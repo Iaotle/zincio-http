@@ -188,10 +188,32 @@ impl AsyncWrite for Upgraded {
     }
 }
 
-#[derive(Clone)]
+/// A wait for an [`Upgrade`]'s receiver.
+type UpgradeLockWait = Pin<
+    Box<
+        dyn Future<Output = tokio::sync::OwnedMutexGuard<oneshot::AsyncReceiver<Upgraded>>>
+            + Send
+            + Sync,
+    >,
+>;
+
 pub(super) struct Upgrade {
     inner: Arc<tokio::sync::Mutex<oneshot::AsyncReceiver<Upgraded>>>,
     pub(super) upgraded: Arc<AtomicBool>,
+    /// The wait for `inner` while a clone holds it, kept between polls: a
+    /// wait dropped at `Pending` is never woken.
+    wait: Option<UpgradeLockWait>,
+}
+
+impl Clone for Upgrade {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            upgraded: Arc::clone(&self.upgraded),
+            wait: None,
+        }
+    }
 }
 
 impl Upgrade {
@@ -200,6 +222,7 @@ impl Upgrade {
         Self {
             inner: Arc::new(tokio::sync::Mutex::new(inner)),
             upgraded: Arc::new(AtomicBool::new(false)),
+            wait: None,
         }
     }
 }
@@ -212,7 +235,13 @@ impl Future for Upgrade {
         self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
-        let mut inner = ready!(std::pin::pin!(self.inner.lock()).poll_unpin(cx));
+        let this = self.get_mut();
+        let inner = &this.inner;
+        let wait = this
+            .wait
+            .get_or_insert_with(|| Box::pin(Arc::clone(inner).lock_owned()));
+        let mut inner = ready!(wait.as_mut().poll(cx));
+        this.wait = None;
         match inner.poll_unpin(cx) {
             std::task::Poll::Ready(result) => std::task::Poll::Ready(result.ok()),
             std::task::Poll::Pending => std::task::Poll::Pending,

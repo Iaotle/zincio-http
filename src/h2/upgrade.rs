@@ -34,7 +34,7 @@ pub(super) fn pair(
             rx: Arc::new(rx),
             rx_fut: None,
             error_tx: Some(error_tx),
-            reset_rx,
+            reset: super::stream::ResetWatch::new(reset_rx),
             wake_tx,
             end: false,
         },
@@ -147,7 +147,7 @@ pub(super) struct UpgradedSendStreamTask {
     // In an `Arc`, so the borrow held by `rx_fut` holds when the task moves.
     rx: Arc<kanal::AsyncReceiver<Box<[u8]>>>,
     error_tx: Option<oneshot::Sender<std::io::Error>>,
-    reset_rx: kanal::AsyncReceiver<u32>,
+    reset: super::stream::ResetWatch,
     wake_tx: kanal::AsyncSender<()>,
     end: bool,
 }
@@ -188,14 +188,11 @@ impl UpgradedSendStreamTask {
                 return Poll::Ready(Ok(()));
             }
 
-            match std::pin::pin!(this.reset_rx.recv()).poll(cx) {
-                Poll::Ready(_) => {
-                    return Poll::Ready(Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "request stream reset",
-                    )))
-                }
-                Poll::Pending => {}
+            if this.reset.poll(cx).is_ready() {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "request stream reset",
+                )));
             }
 
             let rx_fut = if let Some(fut) = &mut this.rx_fut {

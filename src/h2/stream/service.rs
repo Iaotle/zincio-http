@@ -42,7 +42,7 @@ pin_project! {
         #[pin]
         msg_tx_fut: Option<kanal::SendFuture<'static, StreamMsg>>,
         msg_tx: kanal::AsyncSender<StreamMsg>,
-        reset_rx: kanal::AsyncReceiver<u32>,
+        reset: ResetWatch,
         // Pokes the connection's drive loop when a message lands in
         // the channel, so responses are delivered even while the peer
         // idles.
@@ -115,7 +115,7 @@ impl<Fut, ResB> StreamDriver<Fut, ResB> {
         Self {
             msg_tx_fut: None,
             msg_tx,
-            reset_rx,
+            reset: ResetWatch::new(reset_rx),
             wake_tx,
             // Grows on demand; steady state holds only a few messages.
             queue: VecDeque::new(),
@@ -197,7 +197,7 @@ where
                         this.msg_tx,
                         this.wake_tx,
                         this.msg_tx_fut.as_mut(),
-                        this.reset_rx,
+                        this.reset,
                         response_fut,
                         early_hints_rx,
                         response_done,
@@ -244,7 +244,7 @@ where
                     match Self::poll_body(
                         this.msg_tx,
                         this.msg_tx_fut.as_mut(),
-                        this.reset_rx,
+                        this.reset,
                         this.wake_tx,
                         headers,
                         first_frame,
@@ -286,7 +286,7 @@ where
         msg_tx: &mut kanal::AsyncSender<StreamMsg>,
         wake_tx: &kanal::AsyncSender<()>,
         mut msg_tx_fut: Pin<&mut Option<kanal::SendFuture<'static, StreamMsg>>>,
-        reset_rx: &mut kanal::AsyncReceiver<u32>,
+        reset: &mut ResetWatch,
         mut response_fut: Pin<&mut Fut>,
         mut early_hints_rx: Pin<&mut EarlyHintsReceiver>,
         response_done: &mut bool,
@@ -312,7 +312,7 @@ where
                         let (upgraded, task) = super::super::upgrade::pair(
                             recv_stream,
                             msg_tx.clone(),
-                            reset_rx.clone(),
+                            reset.hand_over(),
                             wake_tx.clone(),
                         );
                         let _ = upgrade_tx.send(crate::Upgraded::new(upgraded, None));
@@ -388,9 +388,8 @@ where
                 *response_done = true;
                 continue;
             }
-            match std::pin::pin!(reset_rx.recv()).poll(cx) {
-                Poll::Ready(_) => return ServicePoll::Done,
-                Poll::Pending => {}
+            if reset.poll(cx).is_ready() {
+                return ServicePoll::Done;
             }
             if *send_continue
                 && !*continue_sent
@@ -501,7 +500,7 @@ where
     fn poll_body(
         msg_tx: &mut kanal::AsyncSender<StreamMsg>,
         mut msg_tx_fut: Pin<&mut Option<kanal::SendFuture<'static, StreamMsg>>>,
-        reset_rx: &mut kanal::AsyncReceiver<u32>,
+        reset: &mut ResetWatch,
         wake_tx: &kanal::AsyncSender<()>,
         headers: &mut Option<http::response::Parts>,
         first_frame: &mut Option<http_body::Frame<Bytes>>,
@@ -540,9 +539,8 @@ where
                 return Poll::Ready(());
             }
 
-            match std::pin::pin!(reset_rx.recv()).poll(cx) {
-                Poll::Ready(_) => return Poll::Ready(()),
-                Poll::Pending => {}
+            if reset.poll(cx).is_ready() {
+                return Poll::Ready(());
             }
             let poll_frame = if let Some(frame) = first_frame.take() {
                 Poll::Ready(Some(Ok(frame)))
