@@ -14,6 +14,7 @@
 - Fixed HTTP/3 request bodies and upgraded streams stalling when nothing else woke the reader after a send released the stream (for example when a handler responds before reading an upload).
 - Fixed HTTP/3 server deadlocking on stream header read timeout ([thank you, @Iaotle](https://github.com/ferronweb/zincio-http/pull/67))
 - Fixed occasional HTTP/3 server stream resets with `H3_INTERNAL_ERROR` when sending a `100 Continue` interim response before the client's SETTINGS were received.
+- Fixed HTTP/3 upgraded streams' send task looping after finishing the stream, holding the worker thread.
 - Fixed possible HPACK dynamic table desynchronization caused by stream reset while decoding a HEADERS frame.
 - Fixed possible use of freed memory when an HTTP/1.x or HTTP/2 request body, or an upgraded stream, was moved while waiting on its channel. ([thank you, @Iaotle](https://github.com/ferronweb/zincio-http/pull/79))
 - Fixed some HTTP/2 connections unexpectedly closing due to stream resets

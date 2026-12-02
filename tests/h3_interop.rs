@@ -1157,6 +1157,49 @@ async fn fixture_client_connect() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fixture_client_tunnel_closed_by_both_sides_frees_the_server() {
+    with_timeout(async {
+        let (_server_ep, _client_ep, client_conn, server_conn) = loopback_pair().await;
+        let server = NativeServer::start(
+            server_conn,
+            Http3Options::new().enable_connect_protocol(true),
+            |mut request| async move {
+                if let Some(upgrade) = prepare_upgrade(&mut request) {
+                    zincio::spawn(async move {
+                        let mut tunnel = upgrade.await.expect("upgraded");
+                        let mut received = Vec::new();
+                        tunnel.read_to_end(&mut received).await.expect("read");
+                        tunnel.write_all(&received).await.expect("write");
+                        tunnel.shutdown().await.expect("shutdown");
+                    });
+                }
+                Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::new())))
+            },
+        );
+
+        let mut fixture = Fixture::new(client_conn).await;
+        let (mut send, recv) = fixture
+            .request_open(&pseudo(&[
+                (":method", "CONNECT"),
+                (":protocol", "websocket"),
+                (":scheme", "https"),
+                (":authority", "localhost"),
+                (":path", "/"),
+            ]))
+            .await;
+        Fixture::write_data(&mut send, b"hello").await;
+        send.finish().expect("finish request");
+        let (sections, data) = fixture.response(recv).await;
+        assert_eq!(sections[0].get(":status").map(String::as_str), Some("200"));
+        assert_eq!(data, b"hello");
+
+        // The server's only thread is free to stop.
+        server.shutdown();
+    })
+    .await;
+}
+
 /// Like [`dyn_handler`], but the `x-dyn-token` value is derived from the
 /// request path, so every distinct path forces the server's encoder to
 /// insert a new dynamic entry rather than reference an existing one.
