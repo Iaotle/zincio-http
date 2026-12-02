@@ -13,6 +13,7 @@
 - Fixed HTTP/2 idle timeout being applied incorrectly (timeout for any HTTP/2 server activity instead of intended HTTP/2 peer activity)
 - Fixed HTTP/3 extended CONNECT requests (for example WebSocket over HTTP/3) being accepted without `:scheme` and `:path` pseudo-headers, and losing their path.
 - Fixed HTTP/3 request bodies and upgraded streams stalling when nothing else woke the reader after a send released the stream (for example when a handler responds before reading an upload).
+- Fixed HTTP/3 request stream reads waiting for sends blocked by the peer's flow control (for example on a WebSocket whose client is slow to read).
 - Fixed HTTP/3 server deadlocking on stream header read timeout ([thank you, @Iaotle](https://github.com/ferronweb/zincio-http/pull/67))
 - Fixed HTTP/3 upgraded streams' send task looping after finishing the stream, holding the worker thread.
 - Fixed possible HPACK dynamic table desynchronization caused by stream reset while decoding a HEADERS frame.
