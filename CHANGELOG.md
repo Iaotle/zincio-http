@@ -12,6 +12,7 @@
 - Fixed HTTP/2 custom initial connection window size setting being applied incorrectly.
 - Fixed HTTP/2 idle timeout being applied incorrectly (timeout for any HTTP/2 server activity instead of intended HTTP/2 peer activity)
 - Fixed HTTP/3 server deadlocking on stream header read timeout ([thank you, @Iaotle](https://github.com/ferronweb/zincio-http/pull/67))
+- Fixed HTTP/3 upgraded streams' send task looping after finishing the stream, holding the worker thread.
 - Fixed possible HPACK dynamic table desynchronization caused by stream reset while decoding a HEADERS frame.
 - Fixed some HTTP/2 connections unexpectedly closing due to stream resets
 - Fixed "upgraded" (using extended CONNECT) HTTP/2 and HTTP/3 streams stalling when the server sends data without reading anything from the client (for example when using server-initiated push notifications).
