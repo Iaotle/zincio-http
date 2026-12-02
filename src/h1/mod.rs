@@ -327,22 +327,68 @@ where
         Z: ZerocopySend<Io>,
     {
         let mut keep_alive = true;
+        // For the whole connection, instead of a new timer and a new wait on the token
+        // for each request (a heap push and a cancel, a waiter registered and removed
+        // under the token's lock, iaotle/edge#10): the token's wait, and a timer that
+        // is moved on to each request's deadline only when it fires before it.
+        let mut cancelled = self
+            .cancel_token
+            .clone()
+            .map(|token| Box::pin(token.cancelled_owned()));
+        let mut header_timer: Option<std::pin::Pin<Box<zincio::time::Sleep>>> = None;
 
         while keep_alive {
-            let (mut request, body_tx, send_continue_body) = match if let Some(timeout) =
-                self.options.header_read_timeout
-            {
-                zincio::time::timeout(timeout, async {
-                    if let Some(token) = self.cancel_token.clone() {
-                        token.run_until_cancelled(self.read_request()).await
-                    } else {
-                        Some(self.read_request().await)
+            let deadline = self
+                .options
+                .header_read_timeout
+                .map(|timeout| std::time::Instant::now() + timeout);
+            let timer = match (deadline, &mut header_timer) {
+                (None, _) => None,
+                (Some(_), Some(timer)) => Some(timer),
+                (Some(deadline), slot @ None) => {
+                    Some(slot.insert(Box::pin(zincio::time::sleep_until(deadline))))
+                }
+            };
+            // As `timeout(header_read_timeout, token.run_until_cancelled(read_request()))`
+            // did, but the head first: a head that has come is served even when the token
+            // was cancelled meanwhile (it was dropped unanswered), and a wake-up by the
+            // head costs no look at the token, which takes its lock. Then the token, then
+            // the time; without a timeout, the head alone.
+            let outcome: Result<Option<_>, ()> = {
+                let read = self.read_request();
+                let mut read = std::pin::pin!(read);
+                match (timer, deadline) {
+                    (Some(timer), Some(deadline)) => {
+                        std::future::poll_fn(|cx| {
+                            use std::future::Future as _;
+                            if let std::task::Poll::Ready(read) = read.as_mut().poll(cx) {
+                                return std::task::Poll::Ready(Ok(Some(read)));
+                            }
+                            if let Some(cancelled) = cancelled.as_mut() {
+                                if cancelled.as_mut().poll(cx).is_ready() {
+                                    return std::task::Poll::Ready(Ok(None));
+                                }
+                            }
+                            if timer.as_mut().poll(cx).is_ready() {
+                                if std::time::Instant::now() >= deadline {
+                                    return std::task::Poll::Ready(Err(()));
+                                }
+                                // An earlier request's deadline: on to this one's. Due
+                                // within the timer's resolution, it is due now, as a new
+                                // timeout's sleep would be.
+                                timer.as_mut().reset(deadline);
+                                if timer.as_mut().poll(cx).is_ready() {
+                                    return std::task::Poll::Ready(Err(()));
+                                }
+                            }
+                            std::task::Poll::Pending
+                        })
+                        .await
                     }
-                })
-                .await
-            } else {
-                Ok(Some(self.read_request().await))
-            } {
+                    _ => Ok(Some(read.await)),
+                }
+            };
+            let (mut request, body_tx, send_continue_body, facts) = match outcome {
                 Ok(Some(Ok(Some(d)))) => d,
                 Ok(Some(Ok(None))) => {
                     return Ok(());
@@ -405,19 +451,10 @@ where
                 }
             };
 
-            // Connection header detection
-            let connection_header_split = request
-                .headers()
-                .get(header::CONNECTION)
-                .and_then(|v| v.to_str().ok())
-                .map(|v| v.split(",").map(|v| v.trim()));
-            let is_connection_close = connection_header_split
-                .clone()
-                .is_some_and(|mut split| split.any(|v| v.eq_ignore_ascii_case("close")));
-            let is_connection_keep_alive = connection_header_split
-                .is_some_and(|mut split| split.any(|v| v.eq_ignore_ascii_case("keep-alive")));
-            keep_alive = !is_connection_close
-                && (is_connection_keep_alive || request.version() == http::Version::HTTP_11);
+            // The request's Connection, Content-Length, Transfer-Encoding, Trailer, TE and
+            // Upgrade, as noted while its head was parsed (edge#10).
+            keep_alive =
+                !facts.close && (facts.keep_alive || request.version() == http::Version::HTTP_11);
 
             let version = request.version();
             let is_head = request.method() == http::Method::HEAD; // Used to inhibit body sending (to keep HTTP protocol compliance)
@@ -448,38 +485,15 @@ where
                 >())
             };
 
-            // Content-Length header
-            let content_length = request
-                .headers()
-                .get(header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0);
-            let chunked = request
-                .headers()
-                .get(header::TRANSFER_ENCODING)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| {
-                    v.split(',')
-                        .any(|v| v.trim().eq_ignore_ascii_case("chunked"))
-                });
-            let has_trailers = request
-                .headers()
-                .get(header::TRAILER)
-                .map(|v| v.to_str().ok().is_some_and(|s| !s.is_empty()))
-                .unwrap_or(false);
-            let write_trailers = request
-                .headers()
-                .get(header::TE)
-                .and_then(|v| v.to_str().ok())
-                .map(|v| {
-                    v.split(',')
-                        .any(|v| v.trim().eq_ignore_ascii_case("trailers"))
-                })
-                .unwrap_or(false);
+            let content_length = facts.content_length.unwrap_or(0);
+            let chunked = facts.chunked;
+            let has_trailers = facts.has_trailers;
+            let write_trailers = facts.write_trailers;
 
-            // Install HTTP upgrade, only when the request asks for one (RFC 9110 Section 7.8)
-            let upgrade = request.headers().contains_key(header::UPGRADE).then(|| {
+            // Install HTTP upgrade, for a request that asks for one (RFC 9110 7.8: a server
+            // switches only to a protocol the request's Upgrade header names). Most do not,
+            // and the channel, its two Arcs and the extension are four allocations (edge#10).
+            let upgrade = facts.upgrade.then(|| {
                 let (upgrade_tx, upgrade_rx) = oneshot::async_channel();
                 let upgrade = Upgrade::new(upgrade_rx);
                 let upgraded = std::sync::Arc::clone(&upgrade.upgraded);
@@ -487,7 +501,18 @@ where
                 (upgrade_tx, upgraded)
             });
 
-            let mut response = {
+            // Most requests have no body, no 100-continue and no early hints: then the
+            // handler's future is awaited alone, without the selects that read the body
+            // and send hints beside it (edge#10).
+            let mut response = if body_tx.is_none()
+                && send_continue_body.is_none()
+                && !self.options.enable_early_hints
+            {
+                drop(early_hints_fut);
+                request_fn(request)
+                    .await
+                    .map_err(|e| std::io::Error::other(e.to_string()))?
+            } else {
                 let mut continue_sent = false;
                 // Use pin, so to not move continue_sent
                 let mut continue_sent_pin = std::pin::Pin::new(&mut continue_sent);
@@ -578,10 +603,11 @@ where
                 response
             };
 
+            // One lookup of the response's Connection for both questions below (edge#10).
+            let response_connection = response.headers().get(header::CONNECTION);
+            let has_connection = response_connection.is_some();
             if keep_alive
-                && response
-                    .headers()
-                    .get(header::CONNECTION)
+                && response_connection
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|s| s.split(",").any(|t| t.trim().eq_ignore_ascii_case("close")))
             {
@@ -599,16 +625,12 @@ where
                     .headers_mut()
                     .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
             } else if keep_alive {
-                if version == Version::HTTP_10
-                    || response.headers().contains_key(header::CONNECTION)
-                {
+                if version == Version::HTTP_10 || has_connection {
                     response
                         .headers_mut()
                         .insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
                 }
-            } else if version == Version::HTTP_11
-                || response.headers().contains_key(header::CONNECTION)
-            {
+            } else if version == Version::HTTP_11 || has_connection {
                 response
                     .headers_mut()
                     .insert(header::CONNECTION, HeaderValue::from_static("close"));

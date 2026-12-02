@@ -10,7 +10,7 @@ use std::{
 };
 
 use bytes::Buf;
-use http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, Uri, Version};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Uri, Version};
 use http_body::Body;
 use kanal::AsyncReceiver;
 use memchr::memmem;
@@ -358,10 +358,11 @@ where
             Request<Incoming>,
             Option<kanal::AsyncSender<Result<http_body::Frame<bytes::Bytes>, std::io::Error>>>,
             Option<Arc<ContinueSignal>>,
+            HeadFacts,
         )>,
         std::io::Error,
     > {
-        let (request, body_tx, send_continue_body) = {
+        let (request, body_tx, send_continue_body, facts) = {
             let Some((head, headers)) = self.get_head().await? else {
                 return Ok(None);
             };
@@ -420,11 +421,13 @@ where
             if additional_capacity > 0 {
                 header_map.reserve(additional_capacity);
             }
+            let mut facts = HeadFacts::default();
             for header in req.headers {
                 if header == &httparse::EMPTY_HEADER {
                     // No more headers...
                     break;
                 }
+                facts.note(header.name, header.value);
                 let name = HeaderName::from_bytes(header.name.as_bytes())
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
                 let value_start = header.value.as_ptr() as usize - head.as_ptr() as usize;
@@ -437,22 +440,10 @@ where
                 };
                 header_map.append(name, value);
             }
-            // A channel for the body only when there is one, by the rules the
-            // connection reads it by (`chunked`, or a `Content-Length` above 0):
-            // most requests have none, and the channel is an allocation.
-            let chunked = header_map
-                .get(header::TRANSFER_ENCODING)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| {
-                    v.split(',')
-                        .any(|v| v.trim().eq_ignore_ascii_case("chunked"))
-                });
-            let has_body = chunked
-                || header_map
-                    .get(header::CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .is_some_and(|len| len > 0);
+            // A channel for the body only when there is one: a request without a body is
+            // most of them, and the channel is an allocation and its drop (edge#10). The
+            // same rules as the connection's (`chunked`, `Content-Length`).
+            let has_body = facts.chunked || facts.content_length.is_some_and(|len| len > 0);
             *request.headers_mut() = header_map;
             let (body_tx, body_rx) = if has_body {
                 let (tx, rx) = kanal::bounded_async(2);
@@ -468,9 +459,88 @@ where
                 })
             });
 
-            (request, body_tx, send_continue_body)
+            (request, body_tx, send_continue_body, facts)
         };
-        Ok(Some((request, body_tx, send_continue_body)))
+        Ok(Some((request, body_tx, send_continue_body, facts)))
+    }
+}
+
+/// What the connection needs to know of a request's head, noted while the head is
+/// parsed instead of looked up in its `HeaderMap` afterwards: six lookups, each a hash
+/// of the name, per request (iaotle/edge#10). Each value is the first such header's,
+/// read as `HeaderMap::get(..).to_str()` reads it, so the outcome is the same.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct HeadFacts {
+    /// `Connection` names `close`.
+    pub(crate) close: bool,
+    /// `Connection` names `keep-alive`.
+    pub(crate) keep_alive: bool,
+    /// `Content-Length`, when it parses.
+    pub(crate) content_length: Option<u64>,
+    /// `Transfer-Encoding` names `chunked`.
+    pub(crate) chunked: bool,
+    /// `Trailer` is there and not empty.
+    pub(crate) has_trailers: bool,
+    /// `TE` names `trailers`.
+    pub(crate) write_trailers: bool,
+    /// There is an `Upgrade` header.
+    pub(crate) upgrade: bool,
+    /// Which of the names above have been seen (only the first of each counts).
+    seen: u8,
+}
+
+/// A header value as `HeaderValue::to_str` gives it: `None` unless every byte is visible
+/// ASCII or a tab.
+#[inline]
+fn visible(value: &[u8]) -> Option<&str> {
+    if value.iter().all(|&b| (32..127).contains(&b) || b == b'\t') {
+        std::str::from_utf8(value).ok()
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn names(value: &[u8], token: &str) -> bool {
+    visible(value).is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
+}
+
+impl HeadFacts {
+    #[inline]
+    fn first(&mut self, bit: u8) -> bool {
+        let first = self.seen & bit == 0;
+        self.seen |= bit;
+        first
+    }
+
+    /// Notes one header of the request's head.
+    #[inline]
+    pub(crate) fn note(&mut self, name: &str, value: &[u8]) {
+        match name.len() {
+            10 if name.eq_ignore_ascii_case("connection") && self.first(1) => {
+                if let Some(v) = visible(value) {
+                    for t in v.split(',') {
+                        let t = t.trim();
+                        self.close |= t.eq_ignore_ascii_case("close");
+                        self.keep_alive |= t.eq_ignore_ascii_case("keep-alive");
+                    }
+                }
+            }
+            14 if name.eq_ignore_ascii_case("content-length") && self.first(2) => {
+                self.content_length = visible(value).and_then(|v| v.parse::<u64>().ok());
+            }
+            17 if name.eq_ignore_ascii_case("transfer-encoding") && self.first(4) => {
+                self.chunked = names(value, "chunked");
+            }
+            7 if name.eq_ignore_ascii_case("trailer") && self.first(8) => {
+                self.has_trailers = visible(value).is_some_and(|s| !s.is_empty());
+            }
+            7 if name.eq_ignore_ascii_case("upgrade") => self.upgrade = true,
+            2 if name.eq_ignore_ascii_case("te") && self.first(16) => {
+                self.write_trailers = names(value, "trailers");
+            }
+            _ => {}
+        }
     }
 }
 
