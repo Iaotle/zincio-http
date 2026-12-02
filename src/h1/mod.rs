@@ -64,7 +64,6 @@ pub struct Http1<Io> {
     options: options::Http1Options,
     cancel_token: Option<CancellationToken>,
     parsed_headers: Box<[MaybeUninit<httparse::Header<'static>>]>,
-    date_header_value_cached: Option<(HeaderValue, std::time::SystemTime)>,
     cached_headers: Option<HeaderMap>,
     read_buf: BytesMut,
     response_head_buf: Vec<u8>,
@@ -149,7 +148,6 @@ where
             options,
             cancel_token: None,
             parsed_headers,
-            date_header_value_cached: None,
             cached_headers: None,
             read_buf,
             response_head_buf: Vec::with_capacity(1024),
@@ -160,11 +158,10 @@ where
 
     #[inline]
     fn get_date_header_value(&mut self) -> HeaderValue {
-        crate::date::cached_date_at(
-            &mut self.date_header_value_cached,
-            std::time::SystemTime::now(),
-        )
-        .unwrap_or_else(|| HeaderValue::from_static(""))
+        crate::date::with_thread_date(std::time::SystemTime::now(), |date| {
+            date.cloned()
+                .unwrap_or_else(|| HeaderValue::from_static(""))
+        })
     }
 
     /// Attaches a [`CancellationToken`] for graceful shutdown.
