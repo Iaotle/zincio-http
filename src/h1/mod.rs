@@ -693,13 +693,15 @@ fn search_header_body_separator(slice: &[u8]) -> Option<(usize, usize)> {
         // Slice too short
         return None;
     }
-    for (i, b) in slice.iter().copied().enumerate() {
-        if b == b'\r' {
-            if slice[i + 1..].chunks(3).next() == Some(&b"\n\r\n"[..]) {
-                return Some((i, 4));
-            }
-        } else if b == b'\n' && slice.get(i + 1) == Some(&b'\n') {
-            return Some((i, 2));
+    // From line end to line end instead of byte by byte: either
+    // separator holds a `\n`, at its second byte (`\r\n\r\n`) or its first (`\n\n`),
+    // so the first match is found at the first line end that has one.
+    for j in memchr::memchr_iter(b'\n', slice) {
+        if j > 0 && slice[j - 1] == b'\r' && slice.get(j + 1..j + 3) == Some(&b"\r\n"[..]) {
+            return Some((j - 1, 4));
+        }
+        if slice.get(j + 1) == Some(&b'\n') {
+            return Some((j, 2));
         }
     }
     None
@@ -721,4 +723,44 @@ fn write_chunk_size(dst: &mut [u8; 18], len: usize) -> &[u8] {
     dst[dst.len() - 2] = b'\r';
     dst[dst.len() - 1] = b'\n';
     &dst[pos..]
+}
+
+#[cfg(test)]
+mod separator_tests {
+    /// The byte-by-byte search the one above replaced.
+    fn bytewise(slice: &[u8]) -> Option<(usize, usize)> {
+        if slice.len() < 2 {
+            return None;
+        }
+        for (i, b) in slice.iter().copied().enumerate() {
+            if b == b'\r' {
+                if slice[i + 1..].chunks(3).next() == Some(&b"\n\r\n"[..]) {
+                    return Some((i, 4));
+                }
+            } else if b == b'\n' && slice.get(i + 1) == Some(&b'\n') {
+                return Some((i, 2));
+            }
+        }
+        None
+    }
+
+    /// Every string of up to nine bytes from `\r`, `\n` and `a`.
+    #[test]
+    fn finds_what_the_bytewise_search_found() {
+        let alphabet = *b"\r\na";
+        for len in 0..=9u32 {
+            for mut n in 0..3usize.pow(len) {
+                let mut s = Vec::new();
+                for _ in 0..len {
+                    s.push(alphabet[n % 3]);
+                    n /= 3;
+                }
+                assert_eq!(
+                    super::search_header_body_separator(&s),
+                    bytewise(&s),
+                    "{s:?}"
+                );
+            }
+        }
+    }
 }
