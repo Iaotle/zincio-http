@@ -10,6 +10,17 @@ use crate::h1::{
     write_chunk_size, Http1, ZerocopyResponse, ZerocopySend, WRITE_BUF_BATCH_THRESHOLD,
 };
 
+/// A Content-Length value: an empty body's (redirects, 304s) is the static
+/// `0` rather than a buffer the number is formatted into; the bytes are the same.
+#[inline]
+fn length_value(n: u64) -> HeaderValue {
+    if n == 0 {
+        HeaderValue::from_static("0")
+    } else {
+        n.into()
+    }
+}
+
 impl<Io> Http1<Io>
 where
     Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'static,
@@ -37,7 +48,10 @@ where
         if let Some(suggested_content_length) = response.body().size_hint().exact() {
             let headers = response.headers_mut();
             if !headers.contains_key(header::CONTENT_LENGTH) {
-                headers.insert(header::CONTENT_LENGTH, suggested_content_length.into());
+                headers.insert(
+                    header::CONTENT_LENGTH,
+                    length_value(suggested_content_length),
+                );
             }
         }
 
