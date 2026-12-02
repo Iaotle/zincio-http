@@ -14,7 +14,7 @@ use std::{
 use bytes::{Buf, Bytes};
 use futures_util::FutureExt;
 use tokio::io::{AsyncWrite, ReadBuf};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::h3::h3_stream_error_to_io;
 use crate::h3::stream::{RequestStream, StreamError};
@@ -29,6 +29,7 @@ pub(super) fn pair(inner: Arc<Mutex<RequestStream>>) -> (H3Upgraded, UpgradedSen
         H3Upgraded {
             send_stream,
             inner: Arc::clone(&inner),
+            lock: None,
             buf: Bytes::new(),
         },
         UpgradedSendStreamTask {
@@ -45,6 +46,10 @@ pub(super) fn pair(inner: Arc<Mutex<RequestStream>>) -> (H3Upgraded, UpgradedSen
 pub(super) struct H3Upgraded {
     send_stream: UpgradedSendStreamBridge,
     inner: Arc<Mutex<RequestStream>>,
+    /// The wait for the stream while the send task holds it, kept between
+    /// polls: a wait dropped at `Pending` is never woken.
+    #[allow(clippy::type_complexity)]
+    lock: Option<Pin<Box<dyn Future<Output = OwnedMutexGuard<RequestStream>>>>>,
     buf: Bytes,
 }
 
@@ -58,10 +63,15 @@ impl tokio::io::AsyncRead for H3Upgraded {
         // Drain any request bytes left in the stream as raw I/O.
         if self.buf.is_empty() {
             self.buf = loop {
-                let mut guard = match std::pin::pin!(self.inner.lock()).poll_unpin(cx) {
+                let this = &mut *self;
+                let lock = this
+                    .lock
+                    .get_or_insert_with(|| Box::pin(Arc::clone(&this.inner).lock_owned()));
+                let mut guard = match lock.poll_unpin(cx) {
                     Poll::Ready(guard) => guard,
                     Poll::Pending => return Poll::Pending,
                 };
+                this.lock = None;
                 match guard.poll_recv_data(cx) {
                     Poll::Ready(Ok(None)) => return Poll::Ready(Ok(())),
                     Poll::Ready(Ok(Some(buf))) if !buf.has_remaining() => continue,
