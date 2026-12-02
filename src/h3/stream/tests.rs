@@ -762,44 +762,62 @@ fn connect_request_shape() {
         Some("example.com:443")
     );
 
-    // Extended CONNECT: adds :scheme and :protocol, never :path.
-    let shared = shared_with_encoder();
-    let mut peer_enc = Encoder::new(4096, true);
-    let section = peer_enc.encode_section(
-        0,
-        &[
+    // Extended CONNECT (RFC 9220 Section 3, by RFC 8441 Section 4): adds
+    // :protocol, and carries :scheme and :path, which the URI keeps.
+    let extended = |stream_id: u64, path: Option<&'static str>| {
+        let shared = shared_with_encoder();
+        let mut peer_enc = Encoder::new(4096, true);
+        let mut fields = vec![
             (
                 Bytes::from_static(b":method"),
                 Bytes::from_static(b"CONNECT"),
+            ),
+            (
+                Bytes::from_static(b":protocol"),
+                Bytes::from_static(b"websocket"),
             ),
             (Bytes::from_static(b":scheme"), Bytes::from_static(b"https")),
             (
                 Bytes::from_static(b":authority"),
                 Bytes::from_static(b"example.com"),
             ),
-            (
-                Bytes::from_static(b":protocol"),
-                Bytes::from_static(b"webtransport"),
-            ),
-        ],
-    );
-    shared
-        .decoder
-        .lock()
-        .feed_encoder_stream(&section.encoder_stream)
-        .expect("valid");
-    let mut wire = BytesMut::new();
-    Frame::Headers(section.block).encode(&mut wire);
-    let mut stream = MockBidi::new(61);
-    stream.feed(&wire);
-    let mut request = RequestStream::new(Box::new(stream), Arc::clone(&shared), true);
-    let mut cx2 = cx();
-    let (req2, _) = match request.poll_headers(&mut cx2) {
-        Poll::Ready(Ok(Some(request))) => request,
-        other => panic!("expected extended CONNECT, got {other:?}"),
+        ];
+        if let Some(path) = path {
+            fields.push((
+                Bytes::from_static(b":path"),
+                Bytes::from_static(path.as_bytes()),
+            ));
+        }
+        let section = peer_enc.encode_section(0, &fields);
+        shared
+            .decoder
+            .lock()
+            .feed_encoder_stream(&section.encoder_stream)
+            .expect("valid");
+        let mut wire = BytesMut::new();
+        Frame::Headers(section.block).encode(&mut wire);
+        let mut stream = MockBidi::new(stream_id);
+        stream.feed(&wire);
+        let mut request = RequestStream::new(Box::new(stream), Arc::clone(&shared), true);
+        let mut cx2 = cx();
+        match request.poll_headers(&mut cx2) {
+            Poll::Ready(Ok(Some((request, _)))) => Ok(request),
+            Poll::Ready(Err(e)) => Err(e),
+            other => panic!("expected an answer, got {other:?}"),
+        }
     };
+    let req2 = extended(61, Some("/chat?room=1")).expect("an extended CONNECT");
     assert_eq!(req2.method(), Method::CONNECT);
     assert_eq!(req2.headers().get(":protocol"), None);
+    assert_eq!(
+        req2.extensions()
+            .get::<crate::ext::Protocol>()
+            .map(|p| p.as_str()),
+        Some("websocket")
+    );
+    assert_eq!(req2.uri().to_string(), "https://example.com/chat?room=1");
+    // Without :path it is malformed.
+    assert!(matches!(extended(65, None), Err(StreamError::Message)));
 }
 
 #[test]
