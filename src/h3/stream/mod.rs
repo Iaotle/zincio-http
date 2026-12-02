@@ -816,19 +816,20 @@ fn build_request(
         // This would indicate an extended CONNECT request.
         return Err(StreamError::Message);
     }
-    if connect {
-        if !extended {
-            // RFC 9114 Section 4.1: a plain CONNECT carries only `:method`
-            // and `:authority`; `:scheme` and `:path` must be omitted.
-            if authority.is_none() || scheme.is_some() || path.is_some() {
-                return Err(StreamError::Message);
-            }
+    // An extended CONNECT carries `:scheme` and `:path` (RFC 9220 Section 3,
+    // by RFC 8441 Section 4), and its URI keeps the path.
+    let plain_connect = connect && !extended;
+    if plain_connect {
+        // RFC 9114 Section 4.1: a plain CONNECT carries only `:method`
+        // and `:authority`; `:scheme` and `:path` must be omitted.
+        if authority.is_none() || scheme.is_some() || path.is_some() {
+            return Err(StreamError::Message);
         }
     } else if scheme.is_none() || path.is_none() || authority.is_none() {
         return Err(StreamError::Message);
     }
 
-    let uri = build_uri(connect, &scheme, &authority, &path)?;
+    let uri = build_uri(plain_connect, &scheme, &authority, &path)?;
 
     let mut request = Request::builder()
         .method(method)
@@ -869,7 +870,7 @@ fn build_uri(
     path: &Option<Bytes>,
 ) -> Result<Uri, StreamError> {
     if connect {
-        // RFC 9220: the target is (scheme, authority). The request URI
+        // A plain CONNECT: the target is its authority. The request URI
         // conventionally carries the authority
         let authority = authority.as_ref().expect("CONNECT authority validated");
         let scheme = scheme
