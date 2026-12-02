@@ -10,7 +10,7 @@ use std::{
 };
 
 use bytes::Buf;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Uri, Version};
+use http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, Uri, Version};
 use http_body::Body;
 use kanal::AsyncReceiver;
 use memchr::memmem;
@@ -356,7 +356,7 @@ where
     ) -> Result<
         Option<(
             Request<Incoming>,
-            kanal::AsyncSender<Result<http_body::Frame<bytes::Bytes>, std::io::Error>>,
+            Option<kanal::AsyncSender<Result<http_body::Frame<bytes::Bytes>, std::io::Error>>>,
             Option<Arc<ContinueSignal>>,
         )>,
         std::io::Error,
@@ -391,8 +391,6 @@ where
                 ));
             }
 
-            let (body_tx, body_rx) = kanal::bounded_async(2);
-
             let is_100_continue = self.options.send_continue_response
                 && req.headers.iter().any(|h| {
                     h.name.eq_ignore_ascii_case("expect")
@@ -400,12 +398,7 @@ where
                 });
             let send_continue_body = is_100_continue.then(|| Arc::new(ContinueSignal::default()));
 
-            let request_body = Http1Body {
-                inner_fut: None,
-                inner: Arc::new(body_rx),
-                send_continue_body: send_continue_body.clone(),
-            };
-            let mut request = Request::new(Incoming::H1(request_body));
+            let mut request = Request::new(());
             match req.version {
                 Some(0) => *request.version_mut() = http::Version::HTTP_10,
                 Some(1) => *request.version_mut() = http::Version::HTTP_11,
@@ -444,7 +437,36 @@ where
                 };
                 header_map.append(name, value);
             }
+            // A channel for the body only when there is one, by the rules the
+            // connection reads it by (`chunked`, or a `Content-Length` above 0):
+            // most requests have none, and the channel is an allocation.
+            let chunked = header_map
+                .get(header::TRANSFER_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| {
+                    v.split(',')
+                        .any(|v| v.trim().eq_ignore_ascii_case("chunked"))
+                });
+            let has_body = chunked
+                || header_map
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|len| len > 0);
             *request.headers_mut() = header_map;
+            let (body_tx, body_rx) = if has_body {
+                let (tx, rx) = kanal::bounded_async(2);
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
+            let request = request.map(|()| {
+                Incoming::H1(Http1Body {
+                    inner_fut: None,
+                    inner: body_rx.map(Arc::new),
+                    send_continue_body: send_continue_body.clone(),
+                })
+            });
 
             (request, body_tx, send_continue_body)
         };
@@ -465,8 +487,9 @@ pub(crate) struct Http1Body {
             >,
         >,
     >,
-    // In an `Arc`, so the borrow holds when the body moves.
-    inner: Arc<AsyncReceiver<Result<http_body::Frame<bytes::Bytes>, std::io::Error>>>,
+    /// `None` for a request without a body: it ends at once. In an `Arc`, so
+    /// the borrow holds when the body moves.
+    inner: Option<Arc<AsyncReceiver<Result<http_body::Frame<bytes::Bytes>, std::io::Error>>>>,
     send_continue_body: Option<Arc<ContinueSignal>>,
 }
 
@@ -504,7 +527,10 @@ impl Body for Http1Body {
                 }
             }
 
-            let fut = this.inner.recv();
+            let Some(inner) = &this.inner else {
+                return Poll::Ready(None);
+            };
+            let fut = inner.recv();
             // SAFETY: the future borrows the receiver inside the `Arc`, which keeps
             // its address when the body moves and is dropped after `inner_fut`.
             let fut = unsafe {
@@ -534,7 +560,7 @@ mod tests {
         let (tx, rx) = kanal::bounded_async(2);
         let mut body = Box::new(Http1Body {
             inner_fut: None,
-            inner: Arc::new(rx),
+            inner: Some(Arc::new(rx)),
             send_continue_body: None,
         });
         assert!(Pin::new(&mut *body).poll_frame(&mut cx).is_pending());

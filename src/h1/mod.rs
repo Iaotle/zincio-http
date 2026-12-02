@@ -501,6 +501,9 @@ where
                     unsafe { std::mem::transmute::<&mut bool, &mut bool>(&mut continue_sent_pin) };
 
                 let read_body_fut = async {
+                    let Some(body_tx) = body_tx else {
+                        return Ok(());
+                    };
                     if chunked {
                         mut_self
                             .read_chunked_body_fn(
