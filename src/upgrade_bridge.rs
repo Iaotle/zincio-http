@@ -12,9 +12,11 @@ use tokio::io::AsyncWrite;
 /// Writer side of the bridge between an upgraded stream and the task
 /// that drives the protocol stream.
 pub(crate) struct UpgradedSendStreamBridge {
-    tx: kanal::AsyncSender<Box<[u8]>>,
+    /// Borrows `tx`, so it is declared (and dropped) first.
     #[allow(clippy::type_complexity)]
     tx_fut: Option<Pin<Box<kanal::SendFuture<'static, Box<[u8]>>>>>,
+    /// `None` once the writer was shut down.
+    tx: Option<kanal::AsyncSender<Box<[u8]>>>,
     error_rx: oneshot::AsyncReceiver<std::io::Error>,
 }
 
@@ -31,8 +33,8 @@ impl UpgradedSendStreamBridge {
         let (error_tx, error_rx) = oneshot::async_channel();
         (
             Self {
-                tx,
                 tx_fut: None,
+                tx: Some(tx),
                 error_rx,
             },
             rx,
@@ -55,9 +57,12 @@ impl AsyncWrite for UpgradedSendStreamBridge {
         }
 
         let n = buf.len();
+        let Some(tx) = this.tx.as_ref() else {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        };
 
         loop {
-            match this.tx.try_send(buf.into()) {
+            match tx.try_send(buf.into()) {
                 Ok(true) => return Poll::Ready(Ok(n)),
                 Ok(false) => {}
                 Err(_) => return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())),
@@ -67,7 +72,7 @@ impl AsyncWrite for UpgradedSendStreamBridge {
             // let's just send a 0-byte message instead (HTTP/2 and HTTP/3 upgrade impls
             // would just filter them away).
             let boxed_buf = Box::new([]);
-            let send_fut = this.tx.send(boxed_buf);
+            let send_fut = tx.send(boxed_buf);
             // SAFETY: tx_fut lives as long as tx, which is owned by self.
             let send_fut = unsafe {
                 std::mem::transmute::<
@@ -109,11 +114,17 @@ impl AsyncWrite for UpgradedSendStreamBridge {
 
     #[inline]
     fn poll_shutdown(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), std::io::Error>> {
-        let _ = self.tx.close();
-        match Pin::new(&mut self.error_rx).poll(cx) {
+        let this = self.get_mut();
+        // The sender is dropped, not closed: kanal's `close` empties the queue,
+        // which lost the last chunk written when the protocol task had not taken
+        // it yet. With the last sender gone, the receiver gets what is queued and
+        // then the end. The wait for capacity borrows the sender, so it goes first.
+        this.tx_fut = None;
+        this.tx = None;
+        match Pin::new(&mut this.error_rx).poll(cx) {
             Poll::Ready(Ok(reason)) => Poll::Ready(Err(std::io::Error::other(reason))),
             Poll::Ready(Err(_task_dropped)) => Poll::Ready(Ok(())),
             Poll::Pending => Poll::Pending,
