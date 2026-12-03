@@ -235,14 +235,8 @@ where
                 self.stream_error(stream_id, Reason::ProtocolError);
                 return;
             }
-            if !entry.send_body(BodyMsg::Trailers(trailers)).await {
-                self.mark_closed(stream_id);
-                self.streams.remove(&stream_id);
-                return;
-            }
-            if end_stream {
-                self.end_request_body(stream_id).await;
-            }
+            entry.send_body(BodyMsg::Trailers(trailers)).await;
+            self.end_request_body(stream_id).await;
             return;
         }
         let parsed =
@@ -429,9 +423,8 @@ where
                         // Malformed at once (RFC 9113 Section 8.1.1), before the
                         // handler, which may stop reading at the declared length.
                         StreamDataState::TooLong
-                    } else if !entry.send_body(BodyMsg::Data(data)).await {
-                        StreamDataState::Gone
                     } else {
+                        entry.send_body(BodyMsg::Data(data)).await;
                         StreamDataState::Ok
                     }
                 }
@@ -458,10 +451,6 @@ where
             }
             StreamDataState::Bad => self.stream_error(stream_id, Reason::StreamClosed),
             StreamDataState::TooLong => self.stream_error(stream_id, Reason::ProtocolError),
-            StreamDataState::Gone => {
-                self.mark_closed(stream_id);
-                self.streams.remove(&stream_id);
-            }
             StreamDataState::Ok => {
                 if end_stream {
                     self.end_request_body(stream_id).await;
@@ -474,7 +463,7 @@ where
     /// declared `content-length` (RFC 9113 Section 8.1.2.6).
     #[inline]
     pub(crate) async fn end_request_body(&mut self, stream_id: u32) {
-        let (mismatch, gone) = {
+        let mismatch = {
             let entry = match self.streams.get_mut(&stream_id) {
                 Some(entry) => entry,
                 None => return,
@@ -484,21 +473,16 @@ where
             }
             entry.remote_ended = true;
             if entry.content_length.is_some_and(|cl| entry.data_sum != cl) {
-                (true, false)
-            } else if entry.body_tx.is_none() {
-                // No body channel (the request ended with HEADERS):
-                // there is no body reader to signal EOF to.
-                (false, false)
+                true
             } else {
-                let ok = entry.send_body(BodyMsg::EndStream).await;
-                (false, !ok)
+                // Nobody to tell without a body channel: the request ended
+                // with HEADERS, or the handler let the body go.
+                entry.send_body(BodyMsg::EndStream).await;
+                false
             }
         };
         if mismatch {
             self.stream_error(stream_id, Reason::ProtocolError);
-        } else if gone {
-            self.mark_closed(stream_id);
-            self.streams.remove(&stream_id);
         }
     }
 

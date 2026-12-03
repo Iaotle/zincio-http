@@ -15,6 +15,7 @@
 - Fixed HTTP/3 request bodies and upgraded streams stalling when nothing else woke the reader after a send released the stream (for example when a handler responds before reading an upload).
 - Fixed HTTP/3 request stream reads waiting for sends blocked by the peer's flow control (for example on a WebSocket whose client is slow to read).
 - Fixed HTTP/2 stream resets, HTTP/2 header timeout cancellations and upgrades not waking the tasks waiting for them.
+- Fixed HTTP/2 responses being dropped, with the stream reset, when request body data arrived after the handler stopped reading the request body.
 - Fixed HTTP/3 server deadlocking on stream header read timeout ([thank you, @Iaotle](https://github.com/ferronweb/zincio-http/pull/67))
 - Fixed HTTP/3 upgraded streams' send task looping after finishing the stream, holding the worker thread.
 - Fixed possible HPACK dynamic table desynchronization caused by stream reset while decoding a HEADERS frame.

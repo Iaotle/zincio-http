@@ -842,3 +842,112 @@ fn data_past_the_content_length_is_a_stream_error_at_once() {
         "{decoded:?}"
     );
 }
+
+/// A POST whose handler answers 200 without reading the body, then what the server
+/// wrote back.
+fn answered_without_reading(script: &[u8]) -> Vec<Frame> {
+    let script: Vec<u8> = [CLIENT_PREFACE, script].concat();
+    let reply = zincio::RuntimeBuilder::new()
+        .enable_timer(true)
+        .build()
+        .unwrap()
+        .block_on(async move {
+            let (mut client, server_end) = tokio::io::duplex(1 << 16);
+            let server = zincio::spawn(async move {
+                let conn = Connection::new(server_end, Some(Duration::from_secs(5)), None);
+                let _ = conn
+                    .handle(
+                        Arc::new(|request: Request<Incoming>| async move {
+                            drop(request);
+                            Ok::<_, std::io::Error>(Response::new(
+                                http_body_util::Empty::<Bytes>::new(),
+                            ))
+                        }),
+                        ConnectionOptions::default(),
+                    )
+                    .await;
+            });
+            tokio::io::AsyncWriteExt::write_all(&mut client, &script)
+                .await
+                .expect("write script");
+            let mut reply = Vec::new();
+            let mut buf = [0u8; 4096];
+            while let Ok(Ok(n @ 1..)) = zincio::time::timeout(
+                Duration::from_millis(100),
+                tokio::io::AsyncReadExt::read(&mut client, &mut buf),
+            )
+            .await
+            {
+                reply.extend_from_slice(&buf[..n]);
+            }
+            drop(client);
+            zincio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .expect("server did not finish");
+            reply
+        });
+    decode_frames(&reply)
+}
+
+fn post_block() -> Vec<u8> {
+    let mut block = Vec::new();
+    Encoder::new(4096).encode(
+        &[
+            HpackHeader::new(":method", "POST"),
+            HpackHeader::new(":scheme", "http"),
+            HpackHeader::new(":path", "/"),
+            HpackHeader::new(":authority", "x"),
+        ],
+        &mut block,
+    );
+    block
+}
+
+/// Whether the reply has the response head for stream 1 and no reset of it.
+fn answered(decoded: &[Frame]) -> bool {
+    decoded.iter().any(|f| {
+        matches!(
+            f,
+            Frame::Headers {
+                stream_id: 1,
+                end_stream: true,
+                ..
+            }
+        )
+    }) && !decoded
+        .iter()
+        .any(|f| matches!(f, Frame::Reset { stream_id: 1, .. }))
+}
+
+#[test]
+fn a_body_the_handler_does_not_read_keeps_its_response() {
+    // More DATA frames in one read than the body channel holds: the connection waits on
+    // the ninth, the handler answers and drops the body, and the response is still to
+    // be written when that send fails.
+    let block = post_block();
+    let script = client_script(|writer, out| {
+        writer.write_headers(out, 1, false, true, None, &block);
+        for _ in 0..40 {
+            writer.write_data(out, 1, false, b"some of the body");
+        }
+        writer.write_data(out, 1, true, b"");
+    });
+    let decoded = answered_without_reading(&script);
+    assert!(answered(&decoded), "{decoded:?}");
+}
+
+#[test]
+fn trailers_the_handler_does_not_read_keep_their_response() {
+    let block = post_block();
+    let mut trailers = Vec::new();
+    Encoder::new(4096).encode(&[HpackHeader::new("x-sum", "1")], &mut trailers);
+    let script = client_script(|writer, out| {
+        writer.write_headers(out, 1, false, true, None, &block);
+        for _ in 0..8 {
+            writer.write_data(out, 1, false, b"some of the body");
+        }
+        writer.write_headers(out, 1, true, true, None, &trailers);
+    });
+    let decoded = answered_without_reading(&script);
+    assert!(answered(&decoded), "{decoded:?}");
+}
