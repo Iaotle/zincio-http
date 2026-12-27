@@ -1,8 +1,4 @@
 //! HTTP/3 request stream handling (RFC 9114 Sections 4.1, 4.2 and 6.1).
-//!
-//! [`RequestStream`] wraps a bidirectional QUIC stream, decodes request and
-//! response field sections with the shared QPACK codecs, and enforces the
-//! required frame order. All methods are polling-based.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -415,7 +411,7 @@ impl RequestStream {
         }
         match &self.pending_send {
             PendingSend::ResponseHeaders(_) => {
-                // Re-poll after a Pending transport: just drain send_buf.
+                // Re-poll the pending transport, draining send_buf.
                 ready!(self.poll_write(cx, Bytes::new()))?;
                 let pending = std::mem::replace(&mut self.pending_send, PendingSend::None);
                 if let PendingSend::ResponseHeaders(s) = pending {
@@ -464,7 +460,7 @@ impl RequestStream {
     ) -> Poll<Result<(), StreamError>> {
         match &self.pending_send {
             PendingSend::Data => {
-                // Re-poll after a Pending transport: just drain send_buf.
+                // Re-poll the pending transport, draining send_buf.
                 ready!(self.poll_write(cx, Bytes::new()))?;
                 self.pending_send = PendingSend::None;
                 Poll::Ready(Ok(()))
@@ -495,7 +491,7 @@ impl RequestStream {
         }
         match &self.pending_send {
             PendingSend::Trailers => {
-                // Re-poll after a Pending transport: just drain send_buf.
+                // Re-poll the pending transport, draining send_buf.
                 ready!(self.poll_write(cx, Bytes::new()))?;
                 self.pending_send = PendingSend::None;
                 Poll::Ready(Ok(()))
@@ -744,7 +740,8 @@ fn take_unblocked_for(
     None
 }
 
-/// The monotonic clock the QPACK decoder records blocked sections with.
+/// Wall-clock time in nanoseconds since the Unix epoch, used to age blocked
+/// sections.
 #[inline]
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -812,8 +809,7 @@ fn build_request(
     let connect = method == Method::CONNECT;
     let extended = protocol.is_some();
     if extended && (!connect || !enable_connect) {
-        // RFC 9220 Section 3: `:protocol` only in CONNECT requests.
-        // This would indicate an extended CONNECT request.
+        // `:protocol` is only valid on CONNECT requests (RFC 9220 Section 3).
         return Err(StreamError::Message);
     }
     // An extended CONNECT carries `:scheme` and `:path` (RFC 9220 Section 3,

@@ -6,8 +6,9 @@ use http_body::Body;
 use http_body_util::BodyExt;
 use tokio::io::AsyncWriteExt;
 
-use crate::h1::{
-    write_chunk_size, Http1, ZerocopyResponse, ZerocopySend, WRITE_BUF_BATCH_THRESHOLD,
+use crate::{
+    h1::{write_chunk_size, Http1Write, ZerocopyResponse, ZerocopySend, WRITE_BUF_BATCH_THRESHOLD},
+    Http1Options,
 };
 
 /// A Content-Length value: an empty body's (redirects, 304s) is the static `0` rather
@@ -21,10 +22,11 @@ fn length_value(n: u64) -> HeaderValue {
     }
 }
 
-impl<Io> Http1<Io>
+impl<Io> Http1Write<Io>
 where
-    Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'static,
+    Io: tokio::io::AsyncWrite + Unpin + 'static,
 {
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(crate) async fn write_response<Z: ZerocopySend<Io>>(
         &mut self,
@@ -35,6 +37,8 @@ where
         write_trailers: bool,
         is_head: bool,
         zerocopy: &mut Z,
+        options: &Http1Options,
+        cached_headers: &std::cell::RefCell<Option<HeaderMap>>,
     ) -> Result<(), std::io::Error> {
         // What the head needs from the response's headers, in one pass instead of a
         // lookup (a hash of the name) for each (edge#10): whether it has a Date, and its
@@ -49,13 +53,13 @@ where
                 encoding = encoding.or(Some(value));
             }
         }
-        let add_date = self.options.send_date_header && !has_date;
+        let add_date = options.send_date_header && !has_date;
         // If the body has a size hint, the Content-Length when it is not set
         let add_length = match response.body().size_hint().exact() {
             Some(n) if length.is_none() => Some(n),
             _ => None,
         };
-        // Responses with trailers must use chunked encoding...
+        // Responses with trailers require chunked encoding.
         let chunked = write_trailers
             || match encoding {
                 Some(v) => v.to_str().ok().is_some_and(|s| {
@@ -172,15 +176,19 @@ where
                         // Zerocopy
                         unsafe {
                             self.write_buf
-                                .flush(&mut self.io, self.options.enable_vectored_write)
+                                .flush(&mut self.io, options.enable_vectored_write)
                                 .await?
                         };
+
+                        // SAFETY: the borrowed I/O is only used for zerocopy, and the
+                        // borrow ends when the future is dropped.
+                        let zerocopy_io = unsafe { self.io.borrow_for_zerocopy() };
                         zerocopy
-                            .send(zero_copy, &mut self.io, content_length)
+                            .send(zero_copy, zerocopy_io, content_length)
                             .await?;
                         self.io.flush().await?;
                         let reclaimed_headers = parts.headers;
-                        self.cached_headers = Some(reclaimed_headers);
+                        *cached_headers.borrow_mut() = Some(reclaimed_headers);
                         return Ok(());
                     }
                 }
@@ -192,14 +200,14 @@ where
             let mut first_chunk = true;
             let mut body_len: u64 = 0;
             while let Some(chunk) = futures_util::select_biased! {
-                // Biased, to not flush the buffer before attempting to read the next chunk
+                // Biased, so the next chunk is tried before flushing the buffer.
 
                 chunk = body.frame().fuse() => chunk,
                 _ = (async {
                     if !first_chunk {
                         let _ = unsafe {
                             self.write_buf
-                                .flush(&mut self.io, self.options.enable_vectored_write)
+                                .flush(&mut self.io, options.enable_vectored_write)
                                 .await
                         };
                         let _ = self.io.flush().await;
@@ -234,7 +242,7 @@ where
                         while self.write_buf.len() >= WRITE_BUF_BATCH_THRESHOLD {
                             let bytes_written = unsafe {
                                 self.write_buf
-                                    .write(&mut self.io, self.options.enable_vectored_write)
+                                    .write(&mut self.io, options.enable_vectored_write)
                                     .await?
                             };
                             if bytes_written == 0 {
@@ -281,12 +289,12 @@ where
         }
         unsafe {
             self.write_buf
-                .flush(&mut self.io, self.options.enable_vectored_write)
+                .flush(&mut self.io, options.enable_vectored_write)
                 .await?;
         }
         self.io.flush().await?;
         let reclaimed_headers = parts.headers;
-        self.cached_headers = Some(reclaimed_headers);
+        *cached_headers.borrow_mut() = Some(reclaimed_headers);
 
         Ok(())
     }

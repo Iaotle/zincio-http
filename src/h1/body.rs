@@ -10,12 +10,12 @@ use std::{
 };
 
 use bytes::Buf;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Uri, Version};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Uri};
 use http_body::Body;
 use kanal::AsyncReceiver;
 use memchr::memmem;
 
-use crate::{h1::Http1, Incoming};
+use crate::{h1::Http1Read, Http1Options, Incoming};
 
 /// Coordinates `100 Continue` between the request-body consumer and the
 /// socket reader.
@@ -40,9 +40,9 @@ impl ContinueSignal {
     }
 }
 
-impl<Io> Http1<Io>
+impl<Io> Http1Read<Io>
 where
-    Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'static,
+    Io: tokio::io::AsyncRead + Unpin + 'static,
 {
     #[inline]
     pub(crate) async fn read_body_fn(
@@ -50,19 +50,20 @@ where
         body_tx: kanal::AsyncSender<Result<http_body::Frame<bytes::Bytes>, std::io::Error>>,
         content_length: u64,
         send_continue_body: &Option<Arc<ContinueSignal>>,
-        continue_sent: &mut bool,
-        version: Version,
+        continue_sent: &std::cell::RefCell<bool>,
     ) -> Result<(), std::io::Error> {
         let mut remaining = content_length;
         let mut just_started = true;
         while remaining > 0 {
-            if !*continue_sent
-                && send_continue_body
-                    .as_ref()
-                    .is_some_and(|signal| signal.is_wanted())
             {
-                *continue_sent = true;
-                self.write_100_continue(version).await?;
+                let mut continue_sent = continue_sent.borrow_mut();
+                if !*continue_sent
+                    && send_continue_body
+                        .as_ref()
+                        .is_some_and(|signal| signal.is_wanted())
+                {
+                    *continue_sent = true;
+                }
             }
 
             let have_to_read_buf = !just_started || self.read_buf.is_empty();
@@ -102,8 +103,7 @@ where
         &mut self,
         would_have_trailers: bool,
         send_continue_body: &Option<Arc<ContinueSignal>>,
-        continue_sent: &mut bool,
-        version: Version,
+        continue_sent: &std::cell::RefCell<bool>,
     ) -> Result<bytes::Bytes, std::io::Error> {
         let len = {
             let mut len_buf_pos: usize = 0;
@@ -121,13 +121,15 @@ where
                 let have_to_read_buf = !just_started || self.read_buf.is_empty();
                 just_started = false;
                 if have_to_read_buf {
-                    if !*continue_sent
-                        && send_continue_body
-                            .as_ref()
-                            .is_some_and(|signal| signal.is_wanted())
                     {
-                        *continue_sent = true;
-                        self.write_100_continue(version).await?;
+                        let mut continue_sent = continue_sent.borrow_mut();
+                        if !*continue_sent
+                            && send_continue_body
+                                .as_ref()
+                                .is_some_and(|signal| signal.is_wanted())
+                        {
+                            *continue_sent = true;
+                        }
                     }
                     let Some(n) = self.fill_buf_or_wanted(send_continue_body).await? else {
                         continue;
@@ -186,13 +188,16 @@ where
             let have_to_read_buf = !just_started || self.read_buf.is_empty();
             just_started = false;
             if have_to_read_buf {
-                if !*continue_sent
-                    && send_continue_body
-                        .as_ref()
-                        .is_some_and(|signal| signal.is_wanted())
                 {
-                    *continue_sent = true;
-                    self.write_100_continue(version).await?;
+                    let mut continue_sent = continue_sent.borrow_mut();
+                    if !*continue_sent
+                        && send_continue_body
+                            .as_ref()
+                            .is_some_and(|signal| signal.is_wanted())
+                    {
+                        *continue_sent = true;
+                        //self.write_100_continue(version).await?;
+                    }
                 }
                 let Some(n) = self.fill_buf_or_wanted(send_continue_body).await? else {
                     continue;
@@ -218,10 +223,13 @@ where
     }
 
     #[inline]
-    pub(crate) async fn read_trailers(&mut self) -> Result<Option<HeaderMap>, std::io::Error> {
+    pub(crate) async fn read_trailers(
+        &mut self,
+        options: &Http1Options,
+    ) -> Result<Option<HeaderMap>, std::io::Error> {
         let mut bytes_read: usize = 0;
         let mut just_started = true;
-        while bytes_read < self.options.max_header_size {
+        while bytes_read < options.max_header_size {
             let old_bytes_read = bytes_read;
             let begin_search = old_bytes_read.saturating_sub(3);
 
@@ -235,10 +243,9 @@ where
                         "unexpected EOF",
                     ));
                 }
-                bytes_read = (old_bytes_read + n).min(self.options.max_header_size);
+                bytes_read = (old_bytes_read + n).min(options.max_header_size);
             } else {
-                bytes_read =
-                    (old_bytes_read + self.read_buf.len()).min(self.options.max_header_size)
+                bytes_read = (old_bytes_read + self.read_buf.len()).min(options.max_header_size)
             }
 
             if bytes_read >= 2 && self.read_buf[0] == b'\r' && self.read_buf[1] == b'\n' {
@@ -254,7 +261,7 @@ where
                 let buf_ro = self.read_buf.split_to(to_parse_length).freeze();
 
                 let mut httparse_trailers =
-                    vec![httparse::EMPTY_HEADER; self.options.max_header_count].into_boxed_slice();
+                    vec![httparse::EMPTY_HEADER; options.max_header_count].into_boxed_slice();
                 let status = httparse::parse_headers(&buf_ro, &mut httparse_trailers)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
                 if let httparse::Status::Complete((_, trailers)) = status {
@@ -320,17 +327,12 @@ where
         body_tx: kanal::AsyncSender<Result<http_body::Frame<bytes::Bytes>, std::io::Error>>,
         would_have_trailers: bool,
         send_continue_body: &Option<Arc<ContinueSignal>>,
-        continue_sent: &mut bool,
-        version: Version,
+        continue_sent: &std::cell::RefCell<bool>,
+        options: &Http1Options,
     ) -> Result<(), std::io::Error> {
         loop {
             let chunk = self
-                .read_body_chunk(
-                    would_have_trailers,
-                    send_continue_body,
-                    continue_sent,
-                    version,
-                )
+                .read_body_chunk(would_have_trailers, send_continue_body, continue_sent)
                 .await?;
             if chunk.is_empty() {
                 break;
@@ -340,7 +342,7 @@ where
         }
 
         // Trailers (always parse them, even when if they won't be used to prevent splitting)
-        let trailers = self.read_trailers().await?;
+        let trailers = self.read_trailers(options).await?;
         if would_have_trailers {
             if let Some(trailers) = trailers {
                 let _ = body_tx.send(Ok(http_body::Frame::trailers(trailers))).await;
@@ -353,6 +355,8 @@ where
     #[inline]
     pub(crate) async fn read_request(
         &mut self,
+        options: &Http1Options,
+        cached_headers: &std::cell::RefCell<Option<HeaderMap>>,
     ) -> Result<
         Option<(
             Request<Incoming>,
@@ -363,7 +367,7 @@ where
         std::io::Error,
     > {
         let (request, body_tx, send_continue_body, facts) = {
-            let Some((head, headers)) = self.get_head().await? else {
+            let Some((head, headers)) = self.get_head(options).await? else {
                 return Ok(None);
             };
             // Safety: The headers are read only after the request head has been parsed
@@ -392,7 +396,7 @@ where
                 ));
             }
 
-            let is_100_continue = self.options.send_continue_response
+            let is_100_continue = options.send_continue_response
                 && req.headers.iter().any(|h| {
                     h.name.eq_ignore_ascii_case("expect")
                         && h.value.eq_ignore_ascii_case(b"100-continue")
@@ -415,7 +419,7 @@ where
                 *request.uri_mut() = Uri::from_maybe_shared(head.slice(start..start + path.len()))
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
             }
-            let mut header_map = self.cached_headers.take().unwrap_or_default();
+            let mut header_map = cached_headers.borrow_mut().take().unwrap_or_default();
             header_map.clear();
             let additional_capacity = req.headers.len().saturating_sub(header_map.capacity());
             if additional_capacity > 0 {
@@ -477,6 +481,9 @@ pub(crate) struct HeadFacts {
     pub(crate) keep_alive: bool,
     /// `Content-Length`, when it parses.
     pub(crate) content_length: Option<u64>,
+    /// `Content-Length` is not a number, or `Transfer-Encoding` not text: the
+    /// request is refused (RFC 9112 6.3).
+    pub(crate) malformed: bool,
     /// `Transfer-Encoding` names `chunked`.
     pub(crate) chunked: bool,
     /// `Trailer` is there and not empty.
@@ -527,10 +534,15 @@ impl HeadFacts {
                 }
             }
             14 if name.eq_ignore_ascii_case("content-length") && self.first(2) => {
-                self.content_length = visible(value).and_then(|v| v.parse::<u64>().ok());
+                // `parse` would take a sign.
+                self.content_length = visible(value)
+                    .filter(|v| v.as_bytes().first().is_some_and(u8::is_ascii_digit))
+                    .and_then(|v| v.parse::<u64>().ok());
+                self.malformed |= self.content_length.is_none();
             }
             17 if name.eq_ignore_ascii_case("transfer-encoding") && self.first(4) => {
                 self.chunked = names(value, "chunked");
+                self.malformed |= visible(value).is_none();
             }
             7 if name.eq_ignore_ascii_case("trailer") && self.first(8) => {
                 self.has_trailers = visible(value).is_some_and(|s| !s.is_empty());

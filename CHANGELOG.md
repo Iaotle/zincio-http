@@ -18,8 +18,9 @@
 - Fixed HTTP/2 responses being dropped, with the stream reset, when request body data arrived after the handler stopped reading the request body.
 - Fixed HTTP/3 server deadlocking on stream header read timeout ([thank you, @Iaotle](https://github.com/ferronweb/zincio-http/pull/67))
 - Fixed HTTP/3 upgraded streams' send task looping after finishing the stream, holding the worker thread.
+- Fixed occasional HTTP/3 server stream resets with `H3_INTERNAL_ERROR` when sending a `100 Continue` interim response before the client's SETTINGS were received.
 - Fixed possible HPACK dynamic table desynchronization caused by stream reset while decoding a HEADERS frame.
-- Fixed possible use of freed memory when an HTTP/1.x or HTTP/2 request body, or an upgraded stream, was moved while waiting on its channel.
+- Fixed possible use of freed memory when an HTTP/1.x or HTTP/2 request body, or an upgraded stream, was moved while waiting on its channel. ([thank you, @Iaotle](https://github.com/ferronweb/zincio-http/pull/79))
 - Fixed some HTTP/2 connections unexpectedly closing due to stream resets
 - Fixed "upgraded" (using extended CONNECT) HTTP/2 and HTTP/3 streams stalling when the server sends data without reading anything from the client (for example when using server-initiated push notifications).
 - Fixed upgraded streams possibly losing the last written chunk when shut down right after writing.
@@ -31,6 +32,7 @@
 - The HTTP/1.x server now checks the sent response body size against declared `Content-Length` value.
 - The HTTP/1.x server now enforces a chunk size limit of 4096 bytes (similar to `net/http` in Go).
 - The HTTP/1.x server now returns 431 error by default when requests sent too large header block instead of 400.
+- The HTTP/1.x server now strictly rejects requests that are ambiguous about content representation (`Content-Length` and `Transfer-Encoding` headers).
 - The HTTP/2 server now immediately marks streams exceeding the concurrent stream limit as closed.
 - The HTTP/2 server now properly advertises maximum header list size setting.
 - The HTTP/3 server now checks the request body size against declared `Content-Length` value (similarly to the HTTP/2 server).

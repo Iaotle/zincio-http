@@ -1,8 +1,4 @@
 //! HTTP/2 connection (RFC 9113 Sections 3.5, 5.1, 6.5, 8.1).
-//!
-//! Drives one HTTP/2 connection: reads the preface, negotiates SETTINGS,
-//! handles PING and flow control, and reports protocol violations with
-//! GOAWAY.
 
 use std::{
     collections::VecDeque,
@@ -127,7 +123,7 @@ struct HeaderTimeoutFut {
 impl HeaderTimeoutFut {
     fn new(stream_id: u32, timeout: Duration) -> Self {
         let mut fut = zincio::time::sleep(timeout);
-        // `zincio`'s `Sleep` seems to register a waker on poll...
+        // Poll once so the sleep registers with the runtime.
         let timed_out = Pin::new(&mut fut)
             .poll(&mut Context::from_waker(std::task::Waker::noop()))
             .is_ready();
@@ -232,7 +228,7 @@ pub struct Connection<Io> {
     highest_stream_id: u32,
     /// A connection error is pending; the loop stops after flushing.
     closing: bool,
-    /// Whether the raceful shutdown is in progress.
+    /// Whether graceful shutdown is in progress.
     graceful: bool,
     /// The peer sent GOAWAY: it opens no more streams, and the connection
     /// closes once the ones it has are done (RFC 9113 Section 6.8).
@@ -259,7 +255,7 @@ impl<Io> Connection<Io>
 where
     Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    /// Creates a connection osver `io`, with header read timeout.
+    /// Creates a connection over `io`, with header read timeout.
     #[inline]
     pub fn new(
         io: Io,
@@ -482,7 +478,7 @@ where
                                     | std::io::ErrorKind::ConnectionAborted
                                     | std::io::ErrorKind::UnexpectedEof
                             ) => {
-                            // Connection abruptly closed while idle (no streams)...
+                            // Connection abruptly closed while idle (no streams).
                             return Ok(())
                         }
                         Err(e) => Err(e)?

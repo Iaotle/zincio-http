@@ -108,13 +108,6 @@ fn expected_bytes(headers: &[(Vec<u8>, Vec<u8>)]) -> Vec<(Bytes, Bytes)> {
 }
 
 /// Replays a story against a decoder, in record order.
-///
-/// Encoder-stream records are fed via `feed_encoder_stream`; field-section
-/// records via `decode_block`. A section whose Required Insert Count has not
-/// been reached is parked and decoded when a later encoder record unblocks
-/// it. With `delay_encoder_stream` all sections are delivered before any
-/// encoder bytes, so every dynamic reference blocks first (record
-/// interleaving in `nghttp3/` stories exercises this).
 fn replay_decode(path: &Path, story: &Story) {
     let mut decoder = Decoder::new(story.table_capacity, story.max_blocked_streams);
     let mut parked: VecDeque<Case> = VecDeque::new();
@@ -213,7 +206,7 @@ fn assert_headers(actual: &[(Bytes, Bytes)], expected: &[(Bytes, Bytes)]) {
 /// headers. The decoder advertises the story capacity; the encoder warms its
 /// dynamic table to that capacity first.
 fn replay_encode(story: &Story) {
-    let mut encoder = Encoder::new(story.table_capacity, false);
+    let mut encoder = Encoder::new(story.table_capacity, u64::MAX, false);
     let mut decoder = Decoder::new(story.table_capacity, story.max_blocked_streams);
     if let Some(bytes) = encoder.set_capacity(story.table_capacity) {
         decoder
