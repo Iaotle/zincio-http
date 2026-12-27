@@ -165,13 +165,13 @@ impl StreamEntry {
         std::mem::take(&mut self.field_block)
     }
 
-    /// Forwards a request body message. Returns `false` when the task is
-    /// gone or the request has no body channel.
+    /// Forwards a request body message, or discards it when the handler dropped the body.
     #[inline]
-    pub(crate) async fn send_body(&mut self, msg: BodyMsg) -> bool {
-        match &self.body_tx {
-            Some(tx) => tx.send(msg).await.is_ok(),
-            None => false,
+    pub(crate) async fn send_body(&mut self, msg: BodyMsg) {
+        if let Some(tx) = &self.body_tx {
+            if tx.send(msg).await.is_err() {
+                self.body_tx = None;
+            }
         }
     }
 
