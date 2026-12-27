@@ -112,6 +112,32 @@ async fn test_get_request() {
 }
 
 #[tokio::test]
+async fn test_request_target_forms() {
+    on_local(async {
+        for (method, target) in [
+            ("GET", "/"),
+            ("GET", "/a/b%20c?d=e&f"),
+            ("GET", "http://example.com:8080/a?b"),
+            ("OPTIONS", "*"),
+            ("CONNECT", "example.com:443"),
+        ] {
+            let request = format!("{method} {target} HTTP/1.1\r\nHost: a\r\n\r\n");
+            let (response, result) = round_trip(
+                move |req| async move {
+                    assert_eq!(*req.uri(), target.parse::<http::Uri>().unwrap());
+                    Ok::<_, http::Error>(http::Response::new(Empty::new()))
+                },
+                request.as_bytes(),
+            )
+            .await;
+            result.unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"), "{target}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn test_post_request() {
     on_local(async {
         let (response, result) = round_trip(

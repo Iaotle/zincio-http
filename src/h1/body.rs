@@ -2,7 +2,6 @@ use std::{
     future::Future,
     mem::MaybeUninit,
     pin::Pin,
-    str::FromStr,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -435,8 +434,10 @@ where
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
             }
             if let Some(path) = req.path {
+                let path_start = path.as_ptr() as usize - head.as_ptr() as usize;
                 *request.uri_mut() =
-                    Uri::from_str(path).map_err(|e| std::io::Error::other(e.to_string()))?;
+                    Uri::from_maybe_shared(head.slice(path_start..(path_start + path.len())))
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
             }
             let mut header_map = cached_headers.borrow_mut().take().unwrap_or_default();
             header_map.clear();
