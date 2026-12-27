@@ -17,6 +17,9 @@ use memchr::memmem;
 
 use crate::{h1::Http1Read, Http1Options, Incoming};
 
+/// The most bytes a chunk's size line may take, its CRLF included.
+const MAX_CHUNK_SIZE_LINE: usize = 48;
+
 /// Coordinates `100 Continue` between the request-body consumer and the
 /// socket reader.
 #[derive(Default)]
@@ -98,128 +101,66 @@ where
         Ok(())
     }
 
+    /// Reads a chunk's size line, its CRLF included. A size of 0 is the last chunk.
     #[inline]
-    pub(crate) async fn read_body_chunk(
+    async fn read_chunk_size(
         &mut self,
-        would_have_trailers: bool,
         send_continue_body: &Option<Arc<ContinueSignal>>,
         continue_sent: &std::cell::RefCell<bool>,
-    ) -> Result<bytes::Bytes, std::io::Error> {
-        let len = {
-            let mut len_buf_pos: usize = 0;
-            let mut just_started = true;
-            loop {
-                if len_buf_pos >= 48 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "chunk length buffer overflow",
-                    ));
-                }
-
-                let begin_search = len_buf_pos.saturating_sub(1);
-
-                let have_to_read_buf = !just_started || self.read_buf.is_empty();
-                just_started = false;
-                if have_to_read_buf {
-                    {
-                        let mut continue_sent = continue_sent.borrow_mut();
-                        if !*continue_sent
-                            && send_continue_body
-                                .as_ref()
-                                .is_some_and(|signal| signal.is_wanted())
-                        {
-                            *continue_sent = true;
-                        }
-                    }
-                    let Some(n) = self.fill_buf_or_wanted(send_continue_body).await? else {
-                        continue;
-                    };
-                    if n == 0 {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "unexpected EOF",
-                        ));
-                    }
-                    len_buf_pos += n;
-                } else {
-                    len_buf_pos += self.read_buf.len();
-                }
-
-                if let Some(pos) =
-                    memmem::find(&self.read_buf[begin_search..len_buf_pos.min(48)], b"\r\n")
-                {
-                    let numbers = std::str::from_utf8(&self.read_buf[..begin_search + pos])
-                        .map_err(|_| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "invalid chunk length",
-                            )
-                        })?;
-                    let len = usize::from_str_radix(numbers, 16).map_err(|_| {
+    ) -> Result<u64, std::io::Error> {
+        let mut searched: usize = 0;
+        loop {
+            let line = &self.read_buf[..self.read_buf.len().min(MAX_CHUNK_SIZE_LINE)];
+            let begin_search = searched.saturating_sub(1);
+            if let Some(pos) = memmem::find(&line[begin_search..], b"\r\n") {
+                let line_len = begin_search + pos;
+                let size = std::str::from_utf8(&line[..line_len])
+                    .ok()
+                    .and_then(|digits| u64::from_str_radix(digits, 16).ok())
+                    .ok_or_else(|| {
                         std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk length")
                     })?;
-                    if len > 4096 {
-                        // Similar limit to net/http in Go
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "invalid chunk length",
-                        ));
-                    }
-
-                    // Ignore the trailing CRLF
-                    self.read_buf.advance(begin_search + pos + 2);
-                    break len;
-                }
+                self.read_buf.advance(line_len + 2);
+                return Ok(size);
             }
-        };
-        let mut read = 0;
-        if len == 0 && would_have_trailers {
-            return Ok(bytes::Bytes::new()); // Empty terminating chunk
+            searched = line.len();
+            if searched == MAX_CHUNK_SIZE_LINE {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "chunk length buffer overflow",
+                ));
+            }
+            self.fill_chunk_buf(send_continue_body, continue_sent)
+                .await?;
         }
-        let mut just_started = true;
-        // + 2, because we need to read the trailing CRLF
-        let Some(len_plus_two) = len.checked_add(2) else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "chunk length too large",
-            ));
-        };
-        while read < len_plus_two {
-            let have_to_read_buf = !just_started || self.read_buf.is_empty();
-            just_started = false;
-            if have_to_read_buf {
-                {
-                    let mut continue_sent = continue_sent.borrow_mut();
-                    if !*continue_sent
-                        && send_continue_body
-                            .as_ref()
-                            .is_some_and(|signal| signal.is_wanted())
-                    {
-                        *continue_sent = true;
-                        //self.write_100_continue(version).await?;
-                    }
-                }
-                let Some(n) = self.fill_buf_or_wanted(send_continue_body).await? else {
-                    continue;
-                };
-                if n == 0 {
+    }
+
+    /// Reads more of a chunked body from the socket. The body has not ended yet, so the
+    /// end of the stream is an error.
+    #[inline]
+    async fn fill_chunk_buf(
+        &mut self,
+        send_continue_body: &Option<Arc<ContinueSignal>>,
+        continue_sent: &std::cell::RefCell<bool>,
+    ) -> Result<(), std::io::Error> {
+        loop {
+            if send_continue_body
+                .as_ref()
+                .is_some_and(|signal| signal.is_wanted())
+            {
+                *continue_sent.borrow_mut() = true;
+            }
+            match self.fill_buf_or_wanted(send_continue_body).await? {
+                Some(0) => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "unexpected EOF",
-                    ));
+                    ))
                 }
-                read += n;
-            } else {
-                read += self.read_buf.len();
+                Some(_) => return Ok(()),
+                None => {}
             }
         }
-        let chunk = self.read_buf.split_to(len).freeze();
-        if !chunk.is_empty() {
-            // Ignore the trailing CRLF, except for terminating chunks
-            // (this could interfere with trailers)
-            self.read_buf.advance(2);
-        }
-        Ok(chunk)
     }
 
     #[inline]
@@ -331,14 +272,41 @@ where
         options: &Http1Options,
     ) -> Result<(), std::io::Error> {
         loop {
-            let chunk = self
-                .read_body_chunk(would_have_trailers, send_continue_body, continue_sent)
+            let mut remaining = self
+                .read_chunk_size(send_continue_body, continue_sent)
                 .await?;
-            if chunk.is_empty() {
+            if remaining == 0 {
                 break;
             }
 
-            let _ = body_tx.send(Ok(http_body::Frame::data(chunk))).await;
+            // Passed on as it arrives, so a chunk takes no more memory than any other
+            // body, whatever size it declares.
+            while remaining > 0 {
+                if self.read_buf.is_empty() {
+                    self.fill_chunk_buf(send_continue_body, continue_sent)
+                        .await?;
+                }
+                let len = self
+                    .read_buf
+                    .len()
+                    .min(remaining.min(usize::MAX as u64) as usize);
+                let data = self.read_buf.split_to(len).freeze();
+                remaining -= len as u64;
+
+                let _ = body_tx.send(Ok(http_body::Frame::data(data))).await;
+            }
+
+            while self.read_buf.len() < 2 {
+                self.fill_chunk_buf(send_continue_body, continue_sent)
+                    .await?;
+            }
+            if !self.read_buf.starts_with(b"\r\n") {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "chunk data not followed by CRLF",
+                ));
+            }
+            self.read_buf.advance(2);
         }
 
         // Trailers (always parse them, even when if they won't be used to prevent splitting)
