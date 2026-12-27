@@ -12,7 +12,7 @@ use tokio::io::{AsyncWrite, ReadBuf};
 use tokio::sync::Mutex;
 
 use crate::h3::stream::{RequestStream, StreamError};
-use crate::h3::{h3_stream_error_to_io, StreamLock};
+use crate::h3::{h3_stream_error_to_io, with_stream, StreamLock};
 use crate::upgrade_bridge::UpgradedSendStreamBridge;
 
 /// Splits a shared request stream into read and write halves.
@@ -124,17 +124,15 @@ impl UpgradedSendStreamTask {
     /// One send-data step: consumes `data` on the shared request stream.
     #[inline]
     async fn send_data(inner: Arc<Mutex<RequestStream>>, data: Bytes) -> Result<(), StreamError> {
-        let mut guard = inner.lock().await;
         // `Bytes::clone` is a refcount bump; the peer's flow control shows up
         // as `Pending` on the inner poll.
-        std::future::poll_fn(move |cx| guard.poll_send_data(cx, data.clone())).await
+        with_stream(inner, |stream, cx| stream.poll_send_data(cx, data.clone())).await
     }
 
     /// Finishes the send half (`FIN`) once the consumer closed its write side.
     #[inline]
     async fn finish(inner: Arc<Mutex<RequestStream>>) -> Result<(), StreamError> {
-        let mut guard = inner.lock().await;
-        std::future::poll_fn(|cx| guard.poll_finish(cx)).await
+        with_stream(inner, |stream, cx| stream.poll_finish(cx)).await
     }
 
     #[inline]

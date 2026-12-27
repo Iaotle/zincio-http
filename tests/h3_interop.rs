@@ -1638,9 +1638,9 @@ async fn fixture_client_pending_accept_resets_over_time_keep_the_connection() {
     .await;
 }
 
-/// Sends to a handler whose long response waits on the client's flow control, then
-/// reads the response and expects the handler to get what was sent.
-async fn request_data_arrives_during_a_response(request: &[(&str, &str)]) {
+/// Sends to a handler whose long response waits on the client's flow control, and
+/// expects the handler to get what was sent, after reading the response if `drain`.
+async fn request_data_arrives_during_a_response(request: &[(&str, &str)], drain: bool) {
     const RESPONSE_LEN: usize = 4 * 1024 * 1024;
     let (_server_ep, _client_ep, client_conn, server_conn) = loopback_pair().await;
     let (received_tx, mut received_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1680,9 +1680,11 @@ async fn request_data_arrives_during_a_response(request: &[(&str, &str)]) {
     recv.read_exact(start).await.expect("response has started");
     Fixture::write_data(&mut send, b"hello").await;
     send.finish().expect("finish request");
-    // Lets the server's reader find the stream held.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    recv.read_exact(rest).await.expect("rest of the response");
+    if drain {
+        // Lets the server's reader poll before the response goes on.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        recv.read_exact(rest).await.expect("rest of the response");
+    }
 
     let received = tokio::time::timeout(Duration::from_secs(5), received_rx.recv())
         .await
@@ -1707,10 +1709,20 @@ const TUNNEL: &[(&str, &str)] = &[
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fixture_client_upload_is_read_after_a_blocked_response() {
-    with_timeout(request_data_arrives_during_a_response(UPLOAD)).await;
+    with_timeout(request_data_arrives_during_a_response(UPLOAD, true)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fixture_client_tunnel_is_read_after_a_blocked_write() {
-    with_timeout(request_data_arrives_during_a_response(TUNNEL)).await;
+    with_timeout(request_data_arrives_during_a_response(TUNNEL, true)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fixture_client_upload_is_read_while_the_response_is_blocked() {
+    with_timeout(request_data_arrives_during_a_response(UPLOAD, false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fixture_client_tunnel_is_read_while_a_write_is_blocked() {
+    with_timeout(request_data_arrives_during_a_response(TUNNEL, false)).await;
 }

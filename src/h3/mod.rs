@@ -340,6 +340,17 @@ async fn wait_for_encoder(shared: &Arc<SharedCodecs>) {
     }
 }
 
+/// Polls `f` on the stream until it is ready, letting the stream go between polls
+/// so its reader is not held up by the peer's flow control.
+#[inline]
+pub(super) async fn with_stream<T>(
+    stream: SharedRequest,
+    mut f: impl FnMut(&mut RequestStream, &mut Context<'_>) -> Poll<T>,
+) -> T {
+    let mut lock = StreamLock::new(stream);
+    std::future::poll_fn(|cx| lock.poll_with(cx, &mut f)).await
+}
+
 /// Writes an interim (1xx) response HEADERS frame, waiting for the peer's
 /// SETTINGS first.
 #[inline]
@@ -349,10 +360,12 @@ async fn send_interim_response(
     status: StatusCode,
 ) -> Result<(), std::io::Error> {
     wait_for_encoder(shared).await;
-    let mut guard = stream.lock().await;
-    std::future::poll_fn(|cx| guard.poll_send_response(cx, status, &http::HeaderMap::new()))
-        .await
-        .map_err(h3_stream_error_to_io)
+    let none = http::HeaderMap::new();
+    with_stream(Arc::clone(stream), |stream, cx| {
+        stream.poll_send_response(cx, status, &none)
+    })
+    .await
+    .map_err(h3_stream_error_to_io)
 }
 
 /// Writes the response HEADERS frame for `status`/`headers`, waiting for
@@ -365,19 +378,21 @@ async fn send_response(
     headers: &http::HeaderMap,
 ) -> Result<(), std::io::Error> {
     wait_for_encoder(shared).await;
-    let mut guard = stream.lock().await;
-    std::future::poll_fn(|cx| guard.poll_send_response(cx, status, headers))
-        .await
-        .map_err(h3_stream_error_to_io)
+    with_stream(Arc::clone(stream), |stream, cx| {
+        stream.poll_send_response(cx, status, headers)
+    })
+    .await
+    .map_err(h3_stream_error_to_io)
 }
 
 /// Writes one response DATA frame.
 #[inline]
 async fn send_data(stream: &SharedRequest, data: Bytes) -> Result<(), std::io::Error> {
-    let mut guard = stream.lock().await;
-    std::future::poll_fn(|cx| guard.poll_send_data(cx, data.clone()))
-        .await
-        .map_err(h3_stream_error_to_io)
+    with_stream(Arc::clone(stream), |stream, cx| {
+        stream.poll_send_data(cx, data.clone())
+    })
+    .await
+    .map_err(h3_stream_error_to_io)
 }
 
 /// Writes the response trailers HEADERS frame.
@@ -386,26 +401,26 @@ async fn send_trailers(
     stream: &SharedRequest,
     trailers: &http::HeaderMap,
 ) -> Result<(), std::io::Error> {
-    let mut guard = stream.lock().await;
-    std::future::poll_fn(|cx| guard.poll_send_trailers(cx, trailers))
-        .await
-        .map_err(h3_stream_error_to_io)
+    with_stream(Arc::clone(stream), |stream, cx| {
+        stream.poll_send_trailers(cx, trailers)
+    })
+    .await
+    .map_err(h3_stream_error_to_io)
 }
 
 /// Ends a response that cannot be completed with `H3_INTERNAL_ERROR`.
 async fn abort(stream: &SharedRequest) {
-    let mut guard = stream.lock().await;
-    let _ = std::future::poll_fn(|cx| guard.poll_reset(cx, H3Error::Internal.code())).await;
+    let code = H3Error::Internal.code();
+    let _ = with_stream(Arc::clone(stream), |stream, cx| stream.poll_reset(cx, code)).await;
 }
 
 /// Finishes the response (`FIN`).
 #[inline]
 async fn send_finish(stream: &SharedRequest) -> Result<(), std::io::Error> {
-    let mut guard = stream.lock().await;
-    let finish_result = std::future::poll_fn(|cx| guard.poll_finish(cx))
+    let finish_result = with_stream(Arc::clone(stream), |stream, cx| stream.poll_finish(cx))
         .await
         .map_err(h3_stream_error_to_io);
-    let stopped_result = std::future::poll_fn(|cx| guard.poll_stopped(cx))
+    let stopped_result = with_stream(Arc::clone(stream), |stream, cx| stream.poll_stopped(cx))
         .await
         .map_err(h3_stream_error_to_io);
     finish_result.or(stopped_result)
