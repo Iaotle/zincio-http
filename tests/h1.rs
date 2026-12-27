@@ -288,6 +288,29 @@ async fn test_fragmented_non_vectored() {
 }
 
 #[tokio::test]
+async fn test_content_length_from_the_body() {
+    on_local(async {
+        let (response, result) = round_trip(
+            |req| async move {
+                let body = Bytes::from(req.uri().path()[1..].to_string());
+                Ok::<_, http::Error>(http::Response::new(Full::new(body)))
+            },
+            b"GET / HTTP/1.1\r\nHost: a\r\n\r\nGET /0123456789 HTTP/1.1\r\nHost: a\r\n\r\n",
+        )
+        .await;
+
+        result.unwrap();
+        let response = String::from_utf8(response).unwrap();
+        let lengths: Vec<_> = response
+            .lines()
+            .filter(|line| line.starts_with("content-length"))
+            .collect();
+        assert_eq!(lengths, ["content-length: 0", "content-length: 10"]);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn test_chunked_response() {
     on_local(async {
         let (response, result) = round_trip(

@@ -41,7 +41,11 @@ where
         if let Some(suggested_content_length) = response.body().size_hint().exact() {
             let headers = response.headers_mut();
             if !headers.contains_key(header::CONTENT_LENGTH) {
-                headers.insert(header::CONTENT_LENGTH, suggested_content_length.into());
+                let value = match suggested_content_length {
+                    0 => HeaderValue::from_static("0"),
+                    length => length.into(),
+                };
+                headers.insert(header::CONTENT_LENGTH, value);
             }
         }
 
