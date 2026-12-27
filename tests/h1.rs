@@ -350,6 +350,34 @@ async fn test_chunked_response_trailers() {
 }
 
 #[tokio::test]
+async fn test_bodies_of_requests_with_and_without_one() {
+    on_local(async {
+        let bodies = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = std::rc::Rc::clone(&bodies);
+        let (_, result) = round_trip(
+            move |req| {
+                let seen = std::rc::Rc::clone(&seen);
+                async move {
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    seen.borrow_mut().push(body);
+                    Ok::<_, http::Error>(http::Response::new(Empty::new()))
+                }
+            },
+            b"GET / HTTP/1.1\r\nHost: a\r\n\r\n\
+              POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n\
+              POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\none\
+              POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\ntwo\r\n0\r\n\r\n\
+              GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        )
+        .await;
+
+        result.unwrap();
+        assert_eq!(*bodies.borrow(), ["", "", "one", "two", ""]);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn test_chunked_request() {
     on_local(async {
         let (response, result) = round_trip(

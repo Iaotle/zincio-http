@@ -235,7 +235,7 @@ where
         let mut keep_alive = true;
 
         while keep_alive {
-            let (mut request, body_tx, send_continue_body) = match if let Some(timeout) =
+            let (mut request, send_continue_body) = match if let Some(timeout) =
                 self.options.header_read_timeout
             {
                 zincio::time::timeout(timeout, async {
@@ -443,6 +443,11 @@ where
                 }
                 request.headers_mut().remove(header::CONTENT_LENGTH); // prevent ambiguity from being passed on into server
             }
+            let (body_tx, body_rx) = (chunked || content_length > 0)
+                .then(|| kanal::bounded_async(2))
+                .unzip();
+            let mut request =
+                request.map(|()| Incoming::H1(Http1Body::new(body_rx, send_continue_body.clone())));
             let has_trailers = request
                 .headers()
                 .get(header::TRAILER)
@@ -470,6 +475,9 @@ where
             let was_upgraded = {
                 let mut read_self = self.read.borrow_mut();
                 let read_body_fut_unpin = async {
+                    let Some(body_tx) = body_tx else {
+                        return Ok(());
+                    };
                     if chunked {
                         read_self
                             .read_chunked_body_fn(
