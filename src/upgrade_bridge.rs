@@ -13,8 +13,8 @@ pub(crate) struct UpgradedSendStreamBridge {
     // Borrows `tx`, so it is declared (and dropped) first.
     #[allow(clippy::type_complexity)]
     tx_fut: Option<Pin<Box<kanal::SendFuture<'static, Box<[u8]>>>>>,
-    // In an `Arc`, so the borrow holds when the bridge moves.
-    tx: Arc<kanal::AsyncSender<Box<[u8]>>>,
+    // In an `Arc`, so the borrow holds when the bridge moves. `None` after shutdown.
+    tx: Option<Arc<kanal::AsyncSender<Box<[u8]>>>>,
     error_rx: oneshot::AsyncReceiver<std::io::Error>,
 }
 
@@ -32,7 +32,7 @@ impl UpgradedSendStreamBridge {
         (
             Self {
                 tx_fut: None,
-                tx: Arc::new(tx),
+                tx: Some(Arc::new(tx)),
                 error_rx,
             },
             rx,
@@ -55,9 +55,12 @@ impl AsyncWrite for UpgradedSendStreamBridge {
         }
 
         let n = buf.len();
+        let Some(tx) = this.tx.as_ref() else {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        };
 
         loop {
-            match this.tx.try_send(buf.into()) {
+            match tx.try_send(buf.into()) {
                 Ok(true) => return Poll::Ready(Ok(n)),
                 Ok(false) => {}
                 Err(_) => return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())),
@@ -67,7 +70,7 @@ impl AsyncWrite for UpgradedSendStreamBridge {
             // let's just send a 0-byte message instead (HTTP/2 and HTTP/3 upgrade impls
             // would just filter them away).
             let boxed_buf = Box::new([]);
-            let send_fut = this.tx.send(boxed_buf);
+            let send_fut = tx.send(boxed_buf);
             // SAFETY: the future borrows the sender inside the `Arc`, which keeps its
             // address when the bridge moves and is dropped after `tx_fut`.
             let send_fut = unsafe {
@@ -110,11 +113,14 @@ impl AsyncWrite for UpgradedSendStreamBridge {
 
     #[inline]
     fn poll_shutdown(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), std::io::Error>> {
-        let _ = self.tx.close();
-        match Pin::new(&mut self.error_rx).poll(cx) {
+        let this = self.get_mut();
+        // Dropped, not closed: kanal's `close` discards what is still queued.
+        this.tx_fut = None;
+        this.tx = None;
+        match Pin::new(&mut this.error_rx).poll(cx) {
             Poll::Ready(Ok(reason)) => Poll::Ready(Err(std::io::Error::other(reason))),
             Poll::Ready(Err(_task_dropped)) => Poll::Ready(Ok(())),
             Poll::Pending => Poll::Pending,
@@ -147,5 +153,19 @@ mod tests {
         assert!(Pin::new(&mut *bridge)
             .poll_write(&mut cx, b"two")
             .is_ready());
+    }
+
+    #[test]
+    fn shutdown_keeps_the_last_write() {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let (mut bridge, rx, _error_tx) = UpgradedSendStreamBridge::channel();
+        assert!(Pin::new(&mut bridge)
+            .poll_write(&mut cx, b"last")
+            .is_ready());
+        assert!(Pin::new(&mut bridge).poll_shutdown(&mut cx).is_pending());
+
+        let rx = rx.to_sync();
+        assert_eq!(rx.recv().as_deref(), Ok(&b"last"[..]));
+        assert!(rx.recv().is_err());
     }
 }
