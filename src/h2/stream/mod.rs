@@ -181,6 +181,56 @@ impl StreamEntry {
     }
 }
 
+/// Watches a stream's reset channel, keeping the wait between polls: a wait
+/// dropped at `Pending` is never woken.
+pub(crate) struct ResetWatch {
+    // Borrows `rx`, so it is declared (and dropped) first.
+    fut: Option<Pin<Box<kanal::ReceiveFuture<'static, u32>>>>,
+    // In an `Arc`, so the borrow holds when the watch moves.
+    rx: Arc<kanal::AsyncReceiver<u32>>,
+}
+
+impl ResetWatch {
+    #[inline]
+    pub(crate) fn new(rx: kanal::AsyncReceiver<u32>) -> Self {
+        Self {
+            fut: None,
+            rx: Arc::new(rx),
+        }
+    }
+
+    /// `Ready` once the stream was reset or the connection dropped it.
+    #[inline]
+    pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let rx = &self.rx;
+        let fut = self.fut.get_or_insert_with(|| {
+            let fut = rx.recv();
+            // SAFETY: the future borrows the receiver inside the `Arc`, which keeps
+            // its address when the watch moves and is dropped after `fut`.
+            Box::pin(unsafe {
+                std::mem::transmute::<
+                    kanal::ReceiveFuture<'_, u32>,
+                    kanal::ReceiveFuture<'static, u32>,
+                >(fut)
+            })
+        });
+        match fut.as_mut().poll(cx) {
+            Poll::Ready(_) => {
+                self.fut = None;
+                Poll::Ready(())
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    /// Stops waiting and hands the channel over, as a reset goes to one waiter only.
+    #[inline]
+    pub(crate) fn hand_over(&mut self) -> kanal::AsyncReceiver<u32> {
+        self.fut = None;
+        (*self.rx).clone()
+    }
+}
+
 /// The request body type exposed as `Incoming::H2`.
 pub(crate) struct H2Body {
     // Borrows `inner`, so it is declared (and dropped) first.

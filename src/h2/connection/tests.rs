@@ -813,6 +813,25 @@ fn frames_after_a_peer_goaway_are_answered_before_closing() {
 }
 
 #[test]
+fn a_cancelled_header_timeout_ends_at_once() {
+    zincio::RuntimeBuilder::new()
+        .enable_timer(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let timeout = HeaderTimeoutFut::new(1, Duration::from_secs(60));
+            let cancel = timeout.get_cancel_token();
+            let waiting = zincio::spawn(timeout);
+            zincio::time::sleep(Duration::from_millis(10)).await;
+            cancel.cancel();
+            let timed_out = zincio::time::timeout(Duration::from_secs(5), waiting)
+                .await
+                .expect("the cancel wakes the timeout");
+            assert_eq!(timed_out, None);
+        });
+}
+
+#[test]
 fn data_past_the_content_length_is_a_stream_error_at_once() {
     // RFC 9113 Section 8.1.1: the DATA frames must add up to `content-length`.
     let mut encoder = Encoder::new(4096);

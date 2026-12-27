@@ -114,6 +114,8 @@ struct HeaderTimeoutFut {
     timed_out: bool,
     fut: zincio::time::Sleep,
     cancel_token: CancellationToken,
+    /// Kept between polls: a wait dropped at `Pending` is never woken.
+    cancelled: Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
 }
 
 impl HeaderTimeoutFut {
@@ -123,11 +125,13 @@ impl HeaderTimeoutFut {
         let timed_out = Pin::new(&mut fut)
             .poll(&mut Context::from_waker(std::task::Waker::noop()))
             .is_ready();
+        let cancel_token = CancellationToken::new();
         HeaderTimeoutFut {
             stream_id,
             timed_out,
             fut,
-            cancel_token: CancellationToken::new(),
+            cancelled: Box::pin(cancel_token.clone().cancelled_owned()),
+            cancel_token,
         }
     }
 
@@ -145,7 +149,7 @@ impl Future for HeaderTimeoutFut {
         if this.timed_out {
             return Poll::Ready(Some(this.stream_id));
         }
-        match std::pin::pin!(this.cancel_token.cancelled()).poll(cx) {
+        match this.cancelled.as_mut().poll(cx) {
             Poll::Ready(_) => {
                 this.timed_out = true;
                 return Poll::Ready(None);
