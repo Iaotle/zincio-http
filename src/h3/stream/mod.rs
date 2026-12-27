@@ -812,19 +812,19 @@ fn build_request(
         // `:protocol` is only valid on CONNECT requests (RFC 9220 Section 3).
         return Err(StreamError::Message);
     }
-    if connect {
-        if !extended {
-            // RFC 9114 Section 4.1: a plain CONNECT carries only `:method`
-            // and `:authority`; `:scheme` and `:path` must be omitted.
-            if authority.is_none() || scheme.is_some() || path.is_some() {
-                return Err(StreamError::Message);
-            }
+    // An extended CONNECT carries `:scheme` and `:path` (RFC 8441 Section 4).
+    let plain_connect = connect && !extended;
+    if plain_connect {
+        // RFC 9114 Section 4.1: a plain CONNECT carries only `:method`
+        // and `:authority`; `:scheme` and `:path` must be omitted.
+        if authority.is_none() || scheme.is_some() || path.is_some() {
+            return Err(StreamError::Message);
         }
     } else if scheme.is_none() || path.is_none() || authority.is_none() {
         return Err(StreamError::Message);
     }
 
-    let uri = build_uri(connect, &scheme, &authority, &path)?;
+    let uri = build_uri(plain_connect, &scheme, &authority, &path)?;
 
     let mut request = Request::builder()
         .method(method)
@@ -859,21 +859,16 @@ fn take_pseudo(slot: &mut Option<Bytes>, value: Bytes) -> Result<(), StreamError
 
 #[inline]
 fn build_uri(
-    connect: bool,
+    plain_connect: bool,
     scheme: &Option<Bytes>,
     authority: &Option<Bytes>,
     path: &Option<Bytes>,
 ) -> Result<Uri, StreamError> {
-    if connect {
-        // The target is (scheme, authority). The request URI
-        // conventionally carries the authority (RFC 9220).
+    if plain_connect {
+        // The target is the authority alone.
         let authority = authority.as_ref().expect("CONNECT authority validated");
-        let scheme = scheme
-            .as_ref()
-            .map(|s| String::from_utf8_lossy(s))
-            .unwrap_or_else(|| std::borrow::Cow::from("http"));
         return Uri::builder()
-            .scheme(scheme.as_ref())
+            .scheme("http")
             .authority(String::from_utf8_lossy(authority).as_ref())
             .path_and_query("")
             .build()

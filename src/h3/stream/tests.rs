@@ -762,7 +762,7 @@ fn connect_request_shape() {
         Some("example.com:443")
     );
 
-    // Extended CONNECT: adds :scheme and :protocol, never :path.
+    // Extended CONNECT: adds :scheme, :path and :protocol.
     let shared = shared_with_encoder();
     let mut peer_enc = Encoder::new(4096, u64::MAX, true);
     let section = peer_enc.encode_section(
@@ -778,8 +778,12 @@ fn connect_request_shape() {
                 Bytes::from_static(b"example.com"),
             ),
             (
+                Bytes::from_static(b":path"),
+                Bytes::from_static(b"/chat?room=1"),
+            ),
+            (
                 Bytes::from_static(b":protocol"),
-                Bytes::from_static(b"webtransport"),
+                Bytes::from_static(b"websocket"),
             ),
         ],
     );
@@ -800,6 +804,42 @@ fn connect_request_shape() {
     };
     assert_eq!(req2.method(), Method::CONNECT);
     assert_eq!(req2.headers().get(":protocol"), None);
+    assert_eq!(req2.uri(), "https://example.com/chat?room=1");
+}
+
+#[test]
+fn extended_connect_without_path_is_message_error() {
+    let shared = shared_with_encoder();
+    let mut peer_enc = Encoder::new(4096, u64::MAX, true);
+    let section = peer_enc.encode_section(
+        0,
+        &[
+            (
+                Bytes::from_static(b":method"),
+                Bytes::from_static(b"CONNECT"),
+            ),
+            (Bytes::from_static(b":scheme"), Bytes::from_static(b"https")),
+            (Bytes::from_static(b":authority"), Bytes::from_static(b"x")),
+            (
+                Bytes::from_static(b":protocol"),
+                Bytes::from_static(b"websocket"),
+            ),
+        ],
+    );
+    shared
+        .decoder
+        .lock()
+        .feed_encoder_stream(&section.encoder_stream)
+        .expect("valid");
+    let mut wire = BytesMut::new();
+    Frame::Headers(section.block).encode(&mut wire);
+    let mut stream = MockBidi::new(65);
+    stream.feed(&wire);
+    let mut request = RequestStream::new(Box::new(stream), shared, true);
+    assert!(matches!(
+        request.poll_headers(&mut cx()),
+        Poll::Ready(Err(StreamError::Message))
+    ));
 }
 
 #[test]
