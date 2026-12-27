@@ -136,6 +136,31 @@ async fn test_post_request() {
 }
 
 #[tokio::test]
+async fn test_date_is_current_on_every_connection() {
+    on_local(async {
+        for _ in 0..2 {
+            let before = std::time::SystemTime::now() - Duration::from_secs(1);
+            let (response, result) = round_trip(
+                |_req| async { Ok::<_, http::Error>(http::Response::new(Empty::new())) },
+                b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+            )
+            .await;
+            result.unwrap();
+            let response = String::from_utf8(response).unwrap();
+            let date = response
+                .lines()
+                .find_map(|line| line.strip_prefix("date: "))
+                .unwrap();
+            let date = httpdate::parse_http_date(date).unwrap();
+            assert!(before < date && date <= std::time::SystemTime::now());
+
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn test_keep_alive() {
     on_local(async {
         let (client_io, server_task) = start(

@@ -35,6 +35,12 @@ use crate::{
 const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 const WRITE_BUF_BATCH_THRESHOLD: usize = 16384;
 
+thread_local! {
+    /// The `Date` value shared by the HTTP/1.x connections of this thread
+    static DATE_HEADER_VALUE_CACHED: RefCell<Option<(HeaderValue, std::time::SystemTime)>> =
+        const { RefCell::new(None) };
+}
+
 /// An HTTP/1.x connection handler.
 ///
 /// `Http1` wraps an async I/O stream (`Io`) and provides a complete
@@ -86,7 +92,6 @@ struct Http1Write<Io> {
     io: IoWrapWrite<Io>,
     response_head_buf: Vec<u8>,
     write_buf: WriteBuf,
-    date_header_value_cached: Option<(HeaderValue, std::time::SystemTime)>,
 }
 
 unsafe impl<Io: Send> Send for Http1<Io> {}
@@ -179,7 +184,6 @@ where
                 io: w,
                 response_head_buf: Vec::with_capacity(1024),
                 write_buf: WriteBuf::new(),
-                date_header_value_cached: None,
             }),
         }
     }
@@ -698,18 +702,11 @@ where
     }
 }
 
-impl<Io> Http1Write<Io>
-where
-    Io: tokio::io::AsyncWrite + Unpin + 'static,
-{
-    #[inline]
-    fn get_date_header_value(&mut self) -> HeaderValue {
-        crate::date::cached_date_at(
-            &mut self.date_header_value_cached,
-            std::time::SystemTime::now(),
-        )
+#[inline]
+fn get_date_header_value() -> HeaderValue {
+    DATE_HEADER_VALUE_CACHED
+        .with_borrow_mut(|cache| crate::date::cached_date_at(cache, std::time::SystemTime::now()))
         .unwrap_or_else(|| HeaderValue::from_static(""))
-    }
 }
 
 impl<Io> Http1Read<Io>
