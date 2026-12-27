@@ -458,11 +458,16 @@ where
                 })
                 .unwrap_or(false);
 
-            // Install HTTP upgrade
-            let (upgrade_tx, upgrade_rx) = oneshot::async_channel();
-            let upgrade = Upgrade::new(upgrade_rx);
-            let upgraded = std::sync::Arc::clone(&upgrade.upgraded);
-            request.extensions_mut().insert(upgrade);
+            // Install HTTP upgrade, only for a request that can ask for one
+            let upgrade = (request.headers().contains_key(header::UPGRADE)
+                || request.method() == http::Method::CONNECT)
+                .then(|| {
+                    let (upgrade_tx, upgrade_rx) = oneshot::async_channel();
+                    let upgrade = Upgrade::new(upgrade_rx);
+                    let upgraded = std::sync::Arc::clone(&upgrade.upgraded);
+                    request.extensions_mut().insert(upgrade);
+                    (upgrade_tx, upgraded)
+                });
 
             let continue_sent = Rc::new(RefCell::new(false));
 
@@ -622,7 +627,9 @@ where
                 }
 
                 let mut was_upgraded = false;
-                if upgraded.load(std::sync::atomic::Ordering::Relaxed) {
+                if upgrade.as_ref().is_some_and(|(_, upgraded)| {
+                    upgraded.load(std::sync::atomic::Ordering::Relaxed)
+                }) {
                     was_upgraded = true;
                     response
                         .headers_mut()
@@ -671,7 +678,7 @@ where
                 was_upgraded
             };
 
-            if was_upgraded {
+            if let (true, Some((upgrade_tx, _))) = (was_upgraded, upgrade) {
                 // HTTP upgrade
                 let (read, write) = (self.read.into_inner(), self.write.into_inner());
                 let frozen_buf = read.read_buf.freeze();

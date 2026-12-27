@@ -497,6 +497,50 @@ async fn test_upgrade_request() {
 }
 
 #[tokio::test]
+async fn test_upgrade_only_when_the_request_asks() {
+    on_local(async {
+        let had_upgrade = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = std::rc::Rc::clone(&had_upgrade);
+        let (response, result) = round_trip(
+            move |mut req| {
+                seen.borrow_mut().push(prepare_upgrade(&mut req).is_some());
+                async { Ok::<_, http::Error>(http::Response::new(Full::new(Bytes::from("ok")))) }
+            },
+            b"GET /1 HTTP/1.1\r\nHost: a\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\nUpgrade: echo\r\n\r\n",
+        )
+        .await;
+
+        result.unwrap();
+        assert_eq!(*had_upgrade.borrow(), [false, true]);
+        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_connect_tunnel_without_upgrade_header() {
+    on_local(async {
+        let (response, result) = round_trip(
+            |mut req| async move {
+                let upgrade = prepare_upgrade(&mut req).unwrap();
+                tokio::task::spawn_local(async move {
+                    let (mut reader, mut writer) = tokio::io::split(upgrade.await.unwrap());
+                    let _ = tokio::io::copy(&mut reader, &mut writer).await;
+                });
+                Ok::<_, http::Error>(http::Response::new(Empty::new()))
+            },
+            b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\nHello, World!",
+        )
+        .await;
+
+        result.unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert!(response.ends_with(b"Hello, World!"));
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn test_invalid_request_line() {
     on_local(async {
         let (response, result) = round_trip(

@@ -260,8 +260,9 @@ impl Future for OnUpgrade {
 /// server has sent the `101 Switching Protocols` response.
 ///
 /// Returns `None` if the request does not carry an upgrade token, which
-/// happens when the connection handler was not configured to support upgrades
-/// or the upgrade extension has already been consumed.
+/// happens when the connection handler was not configured to support upgrades,
+/// the upgrade extension has already been consumed, or an HTTP/1.x request
+/// is not a `CONNECT` and has no `Upgrade` header.
 #[inline]
 pub fn prepare_upgrade(req: &mut Request<impl Body>) -> Option<OnUpgrade> {
     req.extensions_mut().remove::<Upgrade>().map(|inner| {
