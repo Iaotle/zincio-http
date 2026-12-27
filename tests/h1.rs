@@ -1027,3 +1027,89 @@ async fn test_upgrade_downcast_gives_back_the_stream_and_what_was_read() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn test_ambiguous_body_length_is_refused() {
+    on_local(async {
+        for headers in [
+            "Content-Length: +3",
+            "Content-Length: -3",
+            "Content-Length: 3x",
+            "Content-Length: 3, 3",
+            "Content-Length:",
+            "Content-Length: 18446744073709551616",
+            "Transfer-Encoding: chunked\u{e9}",
+            "Content-Length: 3\r\nTransfer-Encoding: chunked",
+            "Transfer-Encoding: chunked\r\nContent-Length: 3",
+        ] {
+            let request =
+                format!("POST / HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n\r\n0\r\n\r\n");
+            let (response, result) = round_trip(
+                |_req| async { Ok::<_, http::Error>(http::Response::new(Empty::<Bytes>::new())) },
+                request.as_bytes(),
+            )
+            .await;
+
+            let response = String::from_utf8_lossy(&response);
+            assert!(
+                response.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "{headers:?}: {response}"
+            );
+            assert_eq!(response.matches("HTTP/1.1 ").count(), 1, "{headers:?}");
+            result.unwrap_err();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_chunked_with_zero_content_length_drops_it() {
+    on_local(async {
+        let (response, result) = round_trip(
+            |req| async {
+                assert!(!req.headers().contains_key(http::header::CONTENT_LENGTH));
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                Ok::<_, http::Error>(http::Response::new(Full::new(body)))
+            },
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+        )
+        .await;
+
+        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert!(response.ends_with(b"\r\n\r\nabc"));
+        result.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_body_broken_after_the_response_ends_the_connection() {
+    on_local(async {
+        let (mut client, server_task) = start(
+            Http1Options::new().header_read_timeout(None),
+            |_req| async { Ok::<_, http::Error>(http::Response::new(Empty::<Bytes>::new())) },
+        )
+        .await;
+        client
+            .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = vec![0; 1024];
+        let n = client.read(&mut response).await.unwrap();
+        assert!(response[..n].starts_with(b"HTTP/1.1 200 OK\r\n"));
+
+        // Not a chunk, but a request: nothing may answer it.
+        client
+            .write_all(b"GET /second HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut rest))
+            .await
+            .expect("the connection stays open")
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&rest), "");
+        server_task.await.unwrap().unwrap_err();
+    })
+    .await;
+}
