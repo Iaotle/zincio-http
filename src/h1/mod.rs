@@ -883,12 +883,12 @@ fn search_header_body_separator(slice: &[u8]) -> Option<(usize, usize)> {
         // Slice too short
         return None;
     }
-    for (i, b) in slice.iter().copied().enumerate() {
-        if b == b'\r' {
-            if slice[i + 1..].chunks(3).next() == Some(&b"\n\r\n"[..]) {
-                return Some((i, 4));
-            }
-        } else if b == b'\n' && slice.get(i + 1) == Some(&b'\n') {
+    // Both separators have a `\n` as their first or second byte
+    for i in memchr::memchr_iter(b'\n', slice) {
+        if i > 0 && slice[i - 1] == b'\r' && slice.get(i + 1..i + 3) == Some(&b"\r\n"[..]) {
+            return Some((i - 1, 4));
+        }
+        if slice.get(i + 1) == Some(&b'\n') {
             return Some((i, 2));
         }
     }
@@ -911,4 +911,41 @@ fn write_chunk_size(dst: &mut [u8; 18], len: usize) -> &[u8] {
     dst[dst.len() - 2] = b'\r';
     dst[dst.len() - 1] = b'\n';
     &dst[pos..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::search_header_body_separator;
+
+    /// The first separator, looked for at each position
+    fn separator_by_position(slice: &[u8]) -> Option<(usize, usize)> {
+        (0..slice.len()).find_map(|i| {
+            if slice[i..].starts_with(b"\r\n\r\n") {
+                Some((i, 4))
+            } else if slice[i..].starts_with(b"\n\n") {
+                Some((i, 2))
+            } else {
+                None
+            }
+        })
+    }
+
+    #[test]
+    fn separator_search_finds_the_first_separator() {
+        // Every string of up to nine bytes of `\r`, `\n` and `a`
+        for len in 0..=9u32 {
+            for mut n in 0..3usize.pow(len) {
+                let mut head = Vec::new();
+                for _ in 0..len {
+                    head.push(b"\r\na"[n % 3]);
+                    n /= 3;
+                }
+                assert_eq!(
+                    search_header_body_separator(&head),
+                    separator_by_position(&head),
+                    "{head:?}"
+                );
+            }
+        }
+    }
 }
