@@ -8,12 +8,11 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
-use futures_util::FutureExt;
 use tokio::io::{AsyncWrite, ReadBuf};
 use tokio::sync::Mutex;
 
-use crate::h3::h3_stream_error_to_io;
 use crate::h3::stream::{RequestStream, StreamError};
+use crate::h3::{h3_stream_error_to_io, StreamLock};
 use crate::upgrade_bridge::UpgradedSendStreamBridge;
 
 /// Splits a shared request stream into read and write halves.
@@ -24,7 +23,7 @@ pub(super) fn pair(inner: Arc<Mutex<RequestStream>>) -> (H3Upgraded, UpgradedSen
     (
         H3Upgraded {
             send_stream,
-            inner: Arc::clone(&inner),
+            inner: StreamLock::new(Arc::clone(&inner)),
             buf: Bytes::new(),
         },
         UpgradedSendStreamTask {
@@ -40,7 +39,7 @@ pub(super) fn pair(inner: Arc<Mutex<RequestStream>>) -> (H3Upgraded, UpgradedSen
 /// The read half of an upgraded stream.
 pub(super) struct H3Upgraded {
     send_stream: UpgradedSendStreamBridge,
-    inner: Arc<Mutex<RequestStream>>,
+    inner: StreamLock,
     buf: Bytes,
 }
 
@@ -54,11 +53,10 @@ impl tokio::io::AsyncRead for H3Upgraded {
         // Drain any request bytes left in the stream as raw I/O.
         if self.buf.is_empty() {
             self.buf = loop {
-                let mut guard = match std::pin::pin!(self.inner.lock()).poll_unpin(cx) {
-                    Poll::Ready(guard) => guard,
-                    Poll::Pending => return Poll::Pending,
-                };
-                match guard.poll_recv_data(cx) {
+                match self
+                    .inner
+                    .poll_with(cx, |stream, cx| stream.poll_recv_data(cx))
+                {
                     Poll::Ready(Ok(None)) => return Poll::Ready(Ok(())),
                     Poll::Ready(Ok(Some(buf))) if !buf.has_remaining() => continue,
                     Poll::Ready(Ok(Some(mut buf))) => {

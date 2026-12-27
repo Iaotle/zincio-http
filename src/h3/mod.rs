@@ -42,7 +42,7 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::stream::FuturesUnordered;
-use futures_util::{ready, Future, FutureExt, StreamExt};
+use futures_util::{ready, Future, StreamExt};
 use http::{Request, Response, StatusCode};
 use http_body::{Body, Frame as BodyFrame};
 use http_body_util::BodyExt;
@@ -121,9 +121,47 @@ impl ConnResetState {
 /// task, the response body, and a possible upgrade all work through it.
 type SharedRequest = Arc<tokio::sync::Mutex<RequestStream>>;
 
+type LockWait =
+    Pin<Box<dyn Future<Output = tokio::sync::OwnedMutexGuard<RequestStream>> + Send + Sync>>;
+
+/// Polls a [`SharedRequest`], keeping the wait for its lock between polls:
+/// a wait dropped at `Pending` is never woken.
+pub(super) struct StreamLock {
+    stream: SharedRequest,
+    wait: Option<LockWait>,
+}
+
+impl StreamLock {
+    #[inline]
+    pub(super) fn new(stream: SharedRequest) -> Self {
+        Self { stream, wait: None }
+    }
+
+    /// Runs `f` on the stream once it is free, holding it for this poll only.
+    #[inline]
+    pub(super) fn poll_with<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        f: impl FnOnce(&mut RequestStream, &mut Context<'_>) -> Poll<T>,
+    ) -> Poll<T> {
+        if self.wait.is_none() {
+            if let Ok(mut guard) = self.stream.try_lock() {
+                return f(&mut guard, cx);
+            }
+        }
+        let stream = &self.stream;
+        let wait = self
+            .wait
+            .get_or_insert_with(|| Box::pin(Arc::clone(stream).lock_owned()));
+        let mut guard = ready!(wait.as_mut().poll(cx));
+        self.wait = None;
+        f(&mut guard, cx)
+    }
+}
+
 /// The read half of a shared request stream, as a [`Body`].
 pub(crate) struct H3Body {
-    stream: SharedRequest,
+    stream: StreamLock,
     data_done: bool,
     send_continue_body: Option<Arc<AtomicBool>>,
     /// The connection's reset accounting, so body-time failures can still
@@ -142,7 +180,7 @@ impl H3Body {
         content_length: Option<u64>,
     ) -> Self {
         Self {
-            stream,
+            stream: StreamLock::new(stream),
             data_done: false,
             send_continue_body,
             conn_state,
@@ -172,11 +210,10 @@ impl Body for H3Body {
 
         if !this.data_done {
             loop {
-                let mut stream = match std::pin::pin!(this.stream.lock()).poll_unpin(cx) {
-                    Poll::Ready(stream) => stream,
-                    Poll::Pending => return Poll::Pending,
-                };
-                match stream.poll_recv_data(cx) {
+                match this
+                    .stream
+                    .poll_with(cx, |stream, cx| stream.poll_recv_data(cx))
+                {
                     Poll::Ready(Ok(Some(data))) => {
                         if data.is_empty() {
                             continue;
@@ -185,7 +222,6 @@ impl Body for H3Body {
                         return Poll::Ready(Some(Ok(BodyFrame::data(data))));
                     }
                     Poll::Ready(Ok(None)) => {
-                        drop(stream);
                         this.data_done = true;
                         break;
                     }
@@ -210,16 +246,10 @@ impl Body for H3Body {
             ))));
         }
 
-        let mut stream = match std::pin::pin!(this.stream.lock()).poll_unpin(cx) {
-            Poll::Ready(stream) => stream,
-            Poll::Pending => {
-                if let Some(scb) = this.send_continue_body.as_ref() {
-                    scb.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                return Poll::Pending;
-            }
-        };
-        match stream.poll_recv_trailers(cx) {
+        match this
+            .stream
+            .poll_with(cx, |stream, cx| stream.poll_recv_trailers(cx))
+        {
             Poll::Ready(Ok(Some(trailers))) => Poll::Ready(Some(Ok(BodyFrame::trailers(trailers)))),
             Poll::Ready(Ok(None)) => Poll::Ready(None),
             Poll::Ready(Err(err)) => {

@@ -16,9 +16,11 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use quinn::Endpoint;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 use zincio::RuntimeBuilder;
 use zincio_http::{
+    prepare_upgrade,
     qpack::{Decoder, Encoder, UnblockedSection},
     Frame, FrameDecoder, Http3, Http3Options, HttpProtocol, Incoming, Settings,
 };
@@ -1591,4 +1593,81 @@ async fn fixture_client_pending_accept_resets_over_time_keep_the_connection() {
         server.shutdown();
     })
     .await;
+}
+
+/// Sends to a handler whose long response waits on the client's flow control, then
+/// reads the response and expects the handler to get what was sent.
+async fn request_data_arrives_during_a_response(request: &[(&str, &str)]) {
+    const RESPONSE_LEN: usize = 4 * 1024 * 1024;
+    let (_server_ep, _client_ep, client_conn, server_conn) = loopback_pair().await;
+    let (received_tx, mut received_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _server = NativeServer::start(
+        server_conn,
+        Http3Options::new().enable_connect_protocol(true),
+        move |mut request| {
+            let received_tx = received_tx.clone();
+            async move {
+                let mut response = Bytes::from(vec![0; RESPONSE_LEN]);
+                if let Some(upgrade) = prepare_upgrade(&mut request) {
+                    let data = std::mem::take(&mut response);
+                    zincio::spawn(async move {
+                        let mut tunnel = upgrade.await.expect("upgraded");
+                        tunnel.write_all(&data).await.expect("write");
+                        let mut received = vec![0; 5];
+                        tunnel.read_exact(&mut received).await.expect("read");
+                        received_tx.send(received).expect("test is waiting");
+                        // Keeps the tunnel open.
+                        zincio::time::sleep(Duration::from_secs(60)).await;
+                    });
+                } else {
+                    zincio::spawn(async move {
+                        let (received, _) = read_body_and_trailers(request.into_body()).await;
+                        received_tx.send(received).expect("test is waiting");
+                    });
+                }
+                Ok::<_, std::convert::Infallible>(Response::new(Full::new(response)))
+            }
+        },
+    );
+
+    let mut fixture = Fixture::new(client_conn).await;
+    let (mut send, mut recv) = fixture.request_open(&pseudo(request)).await;
+    let mut response = vec![0; RESPONSE_LEN];
+    let (start, rest) = response.split_at_mut(64 * 1024);
+    recv.read_exact(start).await.expect("response has started");
+    Fixture::write_data(&mut send, b"hello").await;
+    send.finish().expect("finish request");
+    // Lets the server's reader find the stream held.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    recv.read_exact(rest).await.expect("rest of the response");
+
+    let received = tokio::time::timeout(Duration::from_secs(5), received_rx.recv())
+        .await
+        .expect("the request data reaches the handler");
+    assert_eq!(received.as_deref(), Some(&b"hello"[..]));
+}
+
+const UPLOAD: &[(&str, &str)] = &[
+    (":method", "POST"),
+    (":scheme", "https"),
+    (":authority", "localhost"),
+    (":path", "/"),
+];
+
+const TUNNEL: &[(&str, &str)] = &[
+    (":method", "CONNECT"),
+    (":protocol", "websocket"),
+    (":scheme", "https"),
+    (":authority", "localhost"),
+    (":path", "/"),
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fixture_client_upload_is_read_after_a_blocked_response() {
+    with_timeout(request_data_arrives_during_a_response(UPLOAD)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fixture_client_tunnel_is_read_after_a_blocked_write() {
+    with_timeout(request_data_arrives_during_a_response(TUNNEL)).await;
 }
