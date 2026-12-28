@@ -951,3 +951,93 @@ fn trailers_the_handler_does_not_read_keep_their_response() {
     let decoded = answered_without_reading(&script);
     assert!(answered(&decoded), "{decoded:?}");
 }
+
+#[test]
+fn a_frame_the_body_gives_while_the_connection_writes_is_sent() {
+    // The peer pings, in one read, more than the pipe back to it has room for (1 KiB, with
+    // the start of the response in it), so the connection waits to
+    // write. The body gives its last frame meanwhile and says nothing more: it has to go
+    // out once the peer reads, with no other event to bring it along.
+    let mut block = Vec::new();
+    Encoder::new(4096).encode(
+        &[
+            HpackHeader::new(":method", "GET"),
+            HpackHeader::new(":scheme", "http"),
+            HpackHeader::new(":path", "/"),
+            HpackHeader::new(":authority", "x"),
+        ],
+        &mut block,
+    );
+    let ask = client_script(|writer, out| writer.write_headers(out, 1, true, true, None, &block));
+    let pings = {
+        let mut out = Vec::new();
+        for _ in 0..60 {
+            FrameWriter::new(DEFAULT_MAX_FRAME_SIZE).write_ping(&mut out, b"are you?");
+        }
+        out
+    };
+    let reply = zincio::RuntimeBuilder::new()
+        .enable_timer(true)
+        .build()
+        .unwrap()
+        .block_on(async move {
+            let (mut client, server_end) = tokio::io::duplex(1 << 10);
+            let (frames, body) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+            let body = std::sync::Mutex::new(Some(body));
+            let server = zincio::spawn(async move {
+                let conn = Connection::new(server_end, Some(Duration::from_secs(5)), None);
+                let _ = conn
+                    .handle(
+                        Arc::new(move |_| {
+                            let body = body.lock().unwrap().take().unwrap();
+                            let body = futures_util::stream::unfold(body, |mut body| async {
+                                let data = body.recv().await?;
+                                Some((Ok::<_, std::io::Error>(http_body::Frame::data(data)), body))
+                            });
+                            let body = http_body_util::StreamBody::new(Box::pin(body));
+                            std::future::ready(Ok::<_, std::io::Error>(Response::new(body)))
+                        }),
+                        ConnectionOptions::default(),
+                    )
+                    .await;
+            });
+            let pause = || zincio::time::sleep(Duration::from_millis(50));
+            tokio::io::AsyncWriteExt::write_all(&mut client, &[CLIENT_PREFACE, &ask].concat())
+                .await
+                .expect("write request");
+            frames.send(Bytes::from_static(b"first")).unwrap();
+            pause().await;
+            zincio::time::timeout(
+                Duration::from_secs(2),
+                tokio::io::AsyncWriteExt::write_all(&mut client, &pings),
+            )
+            .await
+            .expect("the pings do not fit")
+            .expect("write pings");
+            pause().await;
+            frames.send(Bytes::from_static(b"last")).unwrap();
+            pause().await;
+            let mut reply = Vec::new();
+            let mut buf = [0u8; 4096];
+            while let Ok(Ok(n @ 1..)) = zincio::time::timeout(
+                Duration::from_millis(200),
+                tokio::io::AsyncReadExt::read(&mut client, &mut buf),
+            )
+            .await
+            {
+                reply.extend_from_slice(&buf[..n]);
+            }
+            drop((client, frames));
+            zincio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .expect("server did not finish");
+            reply
+        });
+    let decoded = decode_frames(&reply);
+    let sent = |wanted: &[u8]| {
+        decoded
+            .iter()
+            .any(|f| matches!(f, Frame::Data { data, .. } if data == wanted))
+    };
+    assert!(sent(b"first") && sent(b"last"), "{decoded:?}");
+}

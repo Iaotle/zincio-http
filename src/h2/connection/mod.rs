@@ -419,69 +419,85 @@ where
         let mut close = false;
         let mut idle_sleep = self.opts.idle_timeout.map(zincio::time::sleep);
         while !close && !((self.graceful || self.peer_goaway) && self.streams.is_empty()) {
-            let wake_recv = wake_rx.recv().fuse();
-            let read = tokio::io::AsyncReadExt::read(&mut self.io, &mut buf).fuse();
+            // Only the event leaves this block: what waited for the others ends here. A wake
+            // that comes while the event is handled (a write the peer holds up) would go to
+            // a receive still waiting, and be lost with it: its stream's messages stayed in
+            // the channel until something else woke the connection.
+            let event = {
+                let wake_recv = wake_rx.recv().fuse();
+                let read = tokio::io::AsyncReadExt::read(&mut self.io, &mut buf).fuse();
 
-            let shutdown_token = self.shutdown.clone();
-            let shutdown_fut = async move {
-                match shutdown_token {
-                    Some(token) => token.cancelled().await,
-                    None => futures_util::future::pending().await,
-                }
-            }
-            .fuse();
-
-            pin_mut!(wake_recv);
-            pin_mut!(read);
-            pin_mut!(shutdown_fut);
-
-            // Idle timeout (RFC 9113 Section 10.5): no frame received from the
-            // peer within `idle_timeout` => graceful shutdown.
-            let idle_unfuse = std::pin::pin!(async {
-                if let Some(s) = &mut idle_sleep {
-                    s.await;
-                } else {
-                    futures_util::future::pending::<()>().await;
-                }
-            });
-            let mut idle = idle_unfuse.fuse();
-
-            let stream_unfuse = std::pin::pin!(async {
-                loop {
-                    if self.stream_header_timeouts.is_empty() {
-                        futures_util::future::pending::<()>().await;
-                    } else {
-                        let stream_id = self.stream_header_timeouts.next().await;
-                        if let Some(Some(stream_id)) = stream_id {
-                            self.stream_header_timeouts_cancel.remove(&stream_id);
-                            return stream_id;
-                        }
+                let shutdown_token = self.shutdown.clone();
+                let shutdown_fut = async move {
+                    match shutdown_token {
+                        Some(token) => token.cancelled().await,
+                        None => futures_util::future::pending().await,
                     }
                 }
-            });
-            let mut stream = stream_unfuse.fuse();
+                .fuse();
 
-            futures_util::select! {
-                stream_id = stream => {
+                pin_mut!(wake_recv);
+                pin_mut!(read);
+                pin_mut!(shutdown_fut);
+
+                // Idle timeout (RFC 9113 Section 10.5): no frame received from the
+                // peer within `idle_timeout` => graceful shutdown.
+                let idle_unfuse = std::pin::pin!(async {
+                    if let Some(s) = &mut idle_sleep {
+                        s.await;
+                    } else {
+                        futures_util::future::pending::<()>().await;
+                    }
+                });
+                let mut idle = idle_unfuse.fuse();
+
+                let stream_unfuse = std::pin::pin!(async {
+                    loop {
+                        if self.stream_header_timeouts.is_empty() {
+                            futures_util::future::pending::<()>().await;
+                        } else {
+                            let stream_id = self.stream_header_timeouts.next().await;
+                            if let Some(Some(stream_id)) = stream_id {
+                                self.stream_header_timeouts_cancel.remove(&stream_id);
+                                return stream_id;
+                            }
+                        }
+                    }
+                });
+                let mut stream = stream_unfuse.fuse();
+
+                futures_util::select! {
+                    stream_id = stream => Event::HeaderTimeout(stream_id),
+                    n = read => Event::Read(n),
+                    _ = wake_recv => Event::Wake,
+                    _ = shutdown_fut => Event::Shutdown,
+                    _ = idle => Event::Idle,
+                }
+            };
+
+            match event {
+                Event::HeaderTimeout(stream_id) => {
                     self.handle_header_timeout(stream_id);
                     self.drain_outbound();
                     self.flush().await?;
                 }
-                n = read => {
+                Event::Read(n) => {
                     let n = match n {
                         Ok(n) => n,
-                        Err(e) if self.streams.is_empty()
-                            && matches!(
-                                e.kind(),
-                                std::io::ErrorKind::BrokenPipe
-                                    | std::io::ErrorKind::ConnectionReset
-                                    | std::io::ErrorKind::ConnectionAborted
-                                    | std::io::ErrorKind::UnexpectedEof
-                            ) => {
+                        Err(e)
+                            if self.streams.is_empty()
+                                && matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::BrokenPipe
+                                        | std::io::ErrorKind::ConnectionReset
+                                        | std::io::ErrorKind::ConnectionAborted
+                                        | std::io::ErrorKind::UnexpectedEof
+                                ) =>
+                        {
                             // Connection abruptly closed while idle (no streams).
-                            return Ok(())
+                            return Ok(());
                         }
-                        Err(e) => Err(e)?
+                        Err(e) => Err(e)?,
                     };
                     if n == 0 {
                         break; // peer closed; nothing more to say
@@ -494,7 +510,7 @@ where
                         s.reset(std::time::Instant::now() + t);
                     }
                 }
-                _ = wake_recv => {
+                Event::Wake => {
                     // A stream task parked on a full channel; drain it.
 
                     // But first, drain the wake notifications to prevent busy looping
@@ -503,11 +519,12 @@ where
                     self.drain_outbound();
                     self.flush().await?;
                 }
-                _ = shutdown_fut => {
+                Event::Shutdown => {
                     self.begin_graceful_shutdown();
+                    self.drain_outbound();
                     self.flush().await?;
                 }
-                _ = idle => {
+                Event::Idle => {
                     // The peer was silent for `idle_timeout`; close the
                     // connection gracefully (GOAWAY) and stop.
                     self.begin_graceful_shutdown();
@@ -671,6 +688,19 @@ where
         }
     }
 }
+/// What the drive loop goes on for.
+enum Event {
+    /// The header block of this stream did not complete in time.
+    HeaderTimeout(u32),
+    /// Bytes from the peer, or the end of them.
+    Read(std::io::Result<usize>),
+    /// A stream task put something in its channel.
+    Wake,
+    Shutdown,
+    /// The peer was silent for `idle_timeout`.
+    Idle,
+}
+
 /// A boxed response body: the handler's body type is erased at the
 /// stream boundary so `Connection` stays monomorphic.
 struct ConnBody {
