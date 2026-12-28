@@ -1041,3 +1041,82 @@ fn a_frame_the_body_gives_while_the_connection_writes_is_sent() {
     };
     assert!(sent(b"first") && sent(b"last"), "{decoded:?}");
 }
+
+#[test]
+fn a_body_that_ends_with_its_channel_full_is_sent() {
+    // The head, the frames and the end of the body, all ready at once: for one of these
+    // counts they fill the stream's channel, and the task's last message has to wait.
+    let mut block = Vec::new();
+    Encoder::new(4096).encode(
+        &[
+            HpackHeader::new(":method", "GET"),
+            HpackHeader::new(":scheme", "http"),
+            HpackHeader::new(":path", "/"),
+            HpackHeader::new(":authority", "x"),
+        ],
+        &mut block,
+    );
+    let ask = client_script(|writer, out| writer.write_headers(out, 1, true, true, None, &block));
+    let script: Vec<u8> = [CLIENT_PREFACE, &ask].concat();
+    for count in 1..20 {
+        let script = script.clone();
+        let reply = zincio::RuntimeBuilder::new()
+            .enable_timer(true)
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let (mut client, server_end) = tokio::io::duplex(1 << 16);
+                let server = zincio::spawn(async move {
+                    let conn = Connection::new(server_end, Some(Duration::from_secs(5)), None);
+                    let _ = conn
+                        .handle(
+                            Arc::new(move |_| {
+                                let frames = (0..count).map(|_| {
+                                    let data = Bytes::from_static(b"frame");
+                                    Ok::<_, std::io::Error>(http_body::Frame::data(data))
+                                });
+                                let body = http_body_util::StreamBody::new(
+                                    futures_util::stream::iter(frames),
+                                );
+                                std::future::ready(Ok::<_, std::io::Error>(Response::new(body)))
+                            }),
+                            ConnectionOptions::default(),
+                        )
+                        .await;
+                });
+                tokio::io::AsyncWriteExt::write_all(&mut client, &script)
+                    .await
+                    .expect("write request");
+                let mut reply = Vec::new();
+                let mut buf = [0u8; 4096];
+                while let Ok(Ok(n @ 1..)) = zincio::time::timeout(
+                    Duration::from_millis(100),
+                    tokio::io::AsyncReadExt::read(&mut client, &mut buf),
+                )
+                .await
+                {
+                    reply.extend_from_slice(&buf[..n]);
+                }
+                drop(client);
+                zincio::time::timeout(Duration::from_secs(2), server)
+                    .await
+                    .expect("server did not finish");
+                reply
+            });
+        let decoded = decode_frames(&reply);
+        let (mut bytes, mut ended) = (0, false);
+        for frame in &decoded {
+            if let Frame::Data {
+                data, end_stream, ..
+            } = frame
+            {
+                bytes += data.len();
+                ended |= end_stream;
+            }
+        }
+        assert!(
+            bytes == count * b"frame".len() && ended,
+            "a body of {count} frames: {decoded:?}"
+        );
+    }
+}

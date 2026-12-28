@@ -518,6 +518,9 @@ where
             }
 
             if *end {
+                // Not left to the task's last message: with the channel full that one
+                // waits for the connection, which would not know there is anything to take.
+                let _ = wake_tx.try_send(());
                 return Poll::Ready(());
             }
 
