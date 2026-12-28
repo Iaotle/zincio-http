@@ -245,6 +245,8 @@ pub struct Connection<Io> {
     frame_buffer: Vec<u8>,
     /// Invoked with a [`std::io::Error`] whenever a stream fails.
     stream_error_callback: Option<crate::StreamErrorCallback>,
+    /// What each DATA payload passes through before it waits for the handler.
+    received_data: Option<crate::ReceivedData>,
     /// First connection-level protocol error seen (set by [`Connection::goaway`]).
     connection_error: Option<std::io::Error>,
     stream_header_timeouts: futures_util::stream::FuturesUnordered<HeaderTimeoutFut>,
@@ -295,6 +297,7 @@ where
             date_cache: Arc::new(DateCache::new()),
             frame_buffer: Vec::new(),
             stream_error_callback: None,
+            received_data: None,
             connection_error: None,
             stream_header_timeouts: futures_util::stream::FuturesUnordered::new(),
             stream_header_timeouts_cancel: FxHashMap::default(),
@@ -314,6 +317,13 @@ where
     #[inline]
     pub fn with_stream_error_callback(mut self, callback: crate::StreamErrorCallback) -> Self {
         self.stream_error_callback = Some(callback);
+        self
+    }
+
+    /// Passes each DATA payload through `each` before it waits for the handler.
+    #[inline]
+    pub fn with_received_data(mut self, each: crate::ReceivedData) -> Self {
+        self.received_data = Some(each);
         self
     }
 

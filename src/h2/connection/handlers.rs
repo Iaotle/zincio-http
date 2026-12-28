@@ -421,6 +421,10 @@ where
                         // handler, which may stop reading at the declared length.
                         StreamDataState::TooLong
                     } else {
+                        let data = match &self.received_data {
+                            Some(each) if !data.is_empty() => each(data),
+                            _ => data,
+                        };
                         entry.send_body(BodyMsg::Data(data)).await;
                         StreamDataState::Ok
                     }

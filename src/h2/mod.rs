@@ -4,7 +4,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::h2::date::DateCache;
 use crate::response::sanitize_response_headers;
-use crate::{HttpProtocol, Incoming, StreamErrorCallback};
+use crate::{HttpProtocol, Incoming, ReceivedData, StreamErrorCallback};
 
 mod date;
 mod stream;
@@ -93,6 +93,7 @@ pub struct Http2<Io> {
     options: Http2Options,
     cancel_token: Option<CancellationToken>,
     stream_error_callback: Option<StreamErrorCallback>,
+    received_data: Option<ReceivedData>,
 }
 
 impl<Io> Http2<Io>
@@ -114,7 +115,21 @@ where
             options,
             cancel_token: None,
             stream_error_callback: None,
+            received_data: None,
         }
+    }
+
+    /// Passes the payload of every DATA frame through `each` as it is received,
+    /// before it waits for the handler. What it returns takes the payload's
+    /// place, so an owner of the bytes ([`Bytes::from_owner`](bytes::Bytes::from_owner))
+    /// can tell how much of the requests' bodies is held, waiting or in use.
+    #[inline]
+    pub fn received_data<F>(mut self, each: F) -> Self
+    where
+        F: Fn(bytes::Bytes) -> bytes::Bytes + Send + Sync + 'static,
+    {
+        self.received_data = Some(std::sync::Arc::new(each));
+        self
     }
 
     /// Attaches a [`CancellationToken`] for graceful shutdown. Cancelling it
@@ -190,6 +205,10 @@ where
             connection.with_stream_error_callback(callback)
         } else {
             connection
+        };
+        let connection = match self.received_data {
+            Some(each) => connection.with_received_data(each),
+            None => connection,
         };
         connection.handle(shared, options).await
     }
