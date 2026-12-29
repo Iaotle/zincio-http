@@ -27,6 +27,8 @@ use super::sanitize_response;
 
 /// How long a closing connection reads on for the peer's close ([`Connection::linger`]).
 const LINGER: Duration = Duration::from_secs(2);
+/// What may be added in answers to a peer (ACKs, credit) while it takes nothing.
+const MAX_ANSWERS_WAITING: usize = 64 << 10;
 use super::stream::{
     body_queue, BodyMsg, H2Body, MalformedRequest, ParsedRequest, Released, StreamDriver,
     StreamEntry, StreamMsg,
@@ -249,6 +251,12 @@ pub struct Connection<Io> {
     outbound_msgs: Vec<StreamMsg>,
     /// Highest stream id opened by the peer (RFC 9113 Section 5.1.1).
     highest_stream_id: u32,
+    /// How much of `out` is written, while the peer has to take some before the rest is.
+    written: Option<usize>,
+    /// The length of `out` at which reading waits for the peer as well.
+    read_until: usize,
+    /// Streams have something to send that waits for `out`.
+    outbound_waits: bool,
     /// A connection error is pending; the loop stops after flushing.
     closing: bool,
     /// Whether graceful shutdown is in progress.
@@ -321,6 +329,9 @@ where
             outbound_ids: Vec::new(),
             outbound_msgs: Vec::new(),
             highest_stream_id: 0,
+            written: None,
+            read_until: 0,
+            outbound_waits: false,
             closing: false,
             graceful: false,
             peer_goaway: false,
@@ -477,17 +488,44 @@ where
         while !close && !((self.graceful || self.peer_goaway) && self.streams.is_empty()) {
             // Here as well: a wake is lost when it comes while an event is handled.
             self.return_credit();
-            self.flush().await?;
+            self.start_flush().await?;
+            if self.written.is_none() && std::mem::take(&mut self.outbound_waits) {
+                self.drain_pending_data(None);
+                self.drain_outbound();
+                continue;
+            }
             if std::mem::take(&mut self.behind) {
                 yield_now().await;
             }
+            let writing = self.written.is_some();
             // Only the event leaves this block: what waited for the others ends here. A wake
             // that comes while the event is handled (a write the peer holds up) would go to
             // a receive still waiting, and be lost with it: its stream's messages stayed in
             // the channel until something else woke the connection.
             let event = {
                 let wake_recv = wake_rx.recv().fuse();
-                let read = tokio::io::AsyncReadExt::read(&mut self.io, &mut buf).fuse();
+                // Reads on while the peer takes what was written: it may have to finish a write
+                // of its own first. Not without end, for a peer that never reads.
+                let transfer = {
+                    let (io, out, written) = (&mut self.io, &self.out, &mut self.written);
+                    let read_until = self.read_until;
+                    let buf = &mut buf;
+                    std::future::poll_fn(move |cx| {
+                        if let Some(at) = written {
+                            if let Poll::Ready(result) = poll_flush(io, out, at, cx) {
+                                return Poll::Ready(Transfer::Written(result));
+                            }
+                            if out.len() > read_until {
+                                return Poll::Pending;
+                            }
+                        }
+                        let mut read = tokio::io::ReadBuf::new(buf);
+                        Pin::new(&mut *io)
+                            .poll_read(cx, &mut read)
+                            .map(|result| Transfer::Read(result.map(|()| read.filled().len())))
+                    })
+                    .fuse()
+                };
 
                 let shutdown_token = self.shutdown.clone();
                 let shutdown_fut = async move {
@@ -499,16 +537,16 @@ where
                 .fuse();
 
                 pin_mut!(wake_recv);
-                pin_mut!(read);
+                pin_mut!(transfer);
                 pin_mut!(shutdown_fut);
 
                 // Idle timeout (RFC 9113 Section 10.5): no frame received from the
                 // peer within `idle_timeout` => graceful shutdown.
                 let idle_unfuse = std::pin::pin!(async {
-                    if let Some(s) = &mut idle_sleep {
-                        s.await;
-                    } else {
-                        futures_util::future::pending::<()>().await;
+                    match &mut idle_sleep {
+                        // A peer that takes what is written is not idle.
+                        Some(s) if !writing => s.await,
+                        _ => futures_util::future::pending::<()>().await,
                     }
                 });
                 let mut idle = idle_unfuse.fuse();
@@ -530,7 +568,10 @@ where
 
                 futures_util::select! {
                     stream_id = stream => Event::HeaderTimeout(stream_id),
-                    n = read => Event::Read(n),
+                    done = transfer => match done {
+                        Transfer::Written(result) => Event::Written(result),
+                        Transfer::Read(n) => Event::Read(n),
+                    },
                     _ = wake_recv => Event::Wake,
                     _ = shutdown_fut => Event::Shutdown,
                     _ = idle => Event::Idle,
@@ -540,8 +581,12 @@ where
             match event {
                 Event::HeaderTimeout(stream_id) => {
                     self.handle_header_timeout(stream_id);
-                    self.drain_outbound();
-                    self.flush().await?;
+                    self.queue_outbound();
+                }
+                Event::Written(result) => {
+                    result?;
+                    self.out.clear();
+                    self.written = None;
                 }
                 Event::Read(n) => {
                     let n = match n {
@@ -566,9 +611,7 @@ where
                     }
                     self.decoder.extend(&buf[..n]);
                     close = self.process_frames(&request_fn).await?;
-                    self.drain_outbound();
-                    self.return_credit();
-                    self.flush().await?;
+                    self.queue_outbound();
                     if let (Some(s), Some(t)) = (&mut idle_sleep, self.opts.idle_timeout) {
                         s.reset(std::time::Instant::now() + t);
                     }
@@ -579,14 +622,11 @@ where
                     // But first, drain the wake notifications to prevent busy looping
                     let _ = wake_rx.drain_into(&mut wake_rx_drain);
                     wake_rx_drain.clear();
-                    self.drain_outbound();
-                    self.return_credit();
-                    self.flush().await?;
+                    self.queue_outbound();
                 }
                 Event::Shutdown => {
                     self.begin_graceful_shutdown();
-                    self.drain_outbound();
-                    self.flush().await?;
+                    self.queue_outbound();
                 }
                 Event::Idle => {
                     // The peer was silent for `idle_timeout`; close the
@@ -757,6 +797,8 @@ where
 enum Event {
     /// The header block of this stream did not complete in time.
     HeaderTimeout(u32),
+    /// The peer has taken what was written.
+    Written(std::io::Result<()>),
     /// Bytes from the peer, or the end of them.
     Read(std::io::Result<usize>),
     /// A stream task put something in its channel.
@@ -764,6 +806,31 @@ enum Event {
     Shutdown,
     /// The peer was silent for `idle_timeout`.
     Idle,
+}
+
+/// What came of the connection's I/O.
+enum Transfer {
+    Written(std::io::Result<()>),
+    Read(std::io::Result<usize>),
+}
+
+/// Writes `out` from `written` on, then flushes.
+#[inline]
+fn poll_flush<Io: tokio::io::AsyncWrite + Unpin>(
+    io: &mut Io,
+    out: &[u8],
+    written: &mut usize,
+    cx: &mut std::task::Context<'_>,
+) -> Poll<std::io::Result<()>> {
+    while *written < out.len() {
+        let n = std::task::ready!(Pin::new(&mut *io).poll_write(cx, &out[*written..]))?;
+        if n == 0 {
+            return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+        }
+        *written += n;
+    }
+    // As before, only a failed write ends the connection here.
+    Pin::new(io).poll_flush(cx).map(|_| Ok(()))
 }
 
 /// Lets the other tasks of this thread run once.

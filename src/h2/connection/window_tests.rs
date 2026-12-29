@@ -185,16 +185,17 @@ use super::tests::client_script;
 
 async fn handler(
     request: Request<Incoming>,
-) -> Result<Response<http_body_util::Empty<Bytes>>, std::io::Error> {
+) -> Result<Response<http_body_util::Full<Bytes>>, std::io::Error> {
     let path = request.uri().path().to_owned();
     let mut body = request.into_body();
     match path.as_str() {
         "/read" => while body.frame().await.is_some() {},
         "/part" => drop(body.frame().await),
         "/ignore" => {}
+        "/large" => return Ok(Response::new(vec![0; 4 << 20].into())),
         _ => std::future::pending().await,
     }
-    Ok(Response::new(http_body_util::Empty::new()))
+    Ok(Response::new(Bytes::new().into()))
 }
 
 /// However a stream and its data end, the peer gets all of the connection's window back.
@@ -356,6 +357,34 @@ fn a_policy_holds_back_the_streams_that_are_not_read() {
         drop(peer);
         while Arc::strong_count(&guard) > 1 {
             zincio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+}
+
+/// A client may have to finish a write before it reads, so a response that waits for the
+/// client must not keep its data from being read.
+#[test]
+fn a_write_that_waits_for_the_peer_does_not_stop_reading() {
+    with_peer(1 << 20, |mut peer| async move {
+        let large = peer.open("/large", None).await;
+        for stream in [0, large] {
+            peer.frame(|w, out| w.write_window_update(out, stream, 8 << 20))
+                .await;
+        }
+        zincio::time::sleep(Duration::from_millis(100)).await;
+        let uploads = async {
+            for _ in 0..15 {
+                let id = peer.open("/read", None).await;
+                peer.push(id, 16_000, 0, false).await;
+                peer.push(id, 16_000, 0, false).await;
+                peer.push(id, 16_000, 0, true).await;
+            }
+        };
+        zincio::time::timeout(Duration::from_secs(5), uploads)
+            .await
+            .expect("the server reads");
+        while !peer.ended.contains(&(large + 30)) {
+            peer.read().await;
         }
     });
 }

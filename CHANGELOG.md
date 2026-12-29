@@ -10,6 +10,7 @@
 - Fixed HTTP/1.x server splitting requests that contain trailers because trailers presence wasn't declared in a request header.
 - Fixed HTTP/2 client being able to break max frame size setting on the server by setting in on the client side on SETTINGS frame.
 - Fixed an HTTP/2 upload that its handler doesn't read stopping all the other requests on the connection.
+- Fixed an HTTP/2 connection standing still for good when the client has to finish writing before it reads.
 - Fixed HTTP/2 connection and stream windows not getting back the padding of DATA frames.
 - Fixed HTTP/2 custom initial connection window size setting being applied incorrectly.
 - Fixed HTTP/2 idle timeout being applied incorrectly (timeout for any HTTP/2 server activity instead of intended HTTP/2 peer activity)
