@@ -5,11 +5,11 @@ use std::{any::Any, sync::Arc};
 /// What there is of an HTTP/2 connection's request data.
 #[derive(Clone, Copy, Debug)]
 pub struct ReceiveState {
-    /// Bytes that wait for a handler to take them.
+    /// Bytes handlers have not taken, or have taken and not dropped.
     pub waiting: usize,
     /// Bytes the client may still send.
     pub open: usize,
-    /// Bytes handlers have taken or let go of since the last call.
+    /// Bytes dropped since the last call.
     pub taken: usize,
     /// The client goes by the stream window it was last given.
     pub settled: bool,

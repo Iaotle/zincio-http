@@ -27,8 +27,9 @@ pub(crate) struct Released {
     state: Mutex<ReleasedState>,
     /// Wakes the connection when it has credit worth a WINDOW_UPDATE to give back.
     wake_tx: kanal::AsyncSender<()>,
-    /// Held for as long as anything waits (`ReceivePolicy::guard`).
-    _guard: Option<Arc<dyn Any + Send + Sync>>,
+    /// Held for as long as anything waits (`ReceivePolicy::guard`). With it, what a handler
+    /// has taken still counts until it is dropped.
+    guard: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -54,7 +55,7 @@ impl Released {
                 ..Default::default()
             }),
             wake_tx,
-            _guard: guard,
+            guard,
         })
     }
 
@@ -88,6 +89,30 @@ impl Released {
         let mut state = self.state.lock();
         streams.extend(state.streams.drain());
         std::mem::take(&mut state.total)
+    }
+}
+
+/// Data a handler has taken and not dropped.
+struct Taken {
+    data: Bytes,
+    released: Arc<Released>,
+    stream_id: u32,
+}
+
+impl AsRef<[u8]> for Taken {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Drop for Taken {
+    #[inline]
+    fn drop(&mut self) {
+        let data = std::mem::take(&mut self.data);
+        let bytes = data.len();
+        drop(data);
+        self.released.add(self.stream_id, bytes);
     }
 }
 
@@ -233,8 +258,20 @@ impl BodyReceiver {
             state.bytes -= bytes;
             (msg, bytes)
         };
-        self.0.released.add(self.0.stream_id, bytes);
-        Poll::Ready(Some(msg))
+        let queue = &self.0;
+        Poll::Ready(Some(match msg {
+            BodyMsg::Data(data) if queue.released.guard.is_some() => {
+                BodyMsg::Data(Bytes::from_owner(Taken {
+                    data,
+                    released: Arc::clone(&queue.released),
+                    stream_id: queue.stream_id,
+                }))
+            }
+            msg => {
+                queue.released.add(queue.stream_id, bytes);
+                msg
+            }
+        }))
     }
 }
 
@@ -277,6 +314,22 @@ mod tests {
     fn released_by(released: &Released) -> (usize, Vec<(u32, usize)>) {
         let mut streams = Vec::new();
         (released.take(&mut streams), streams)
+    }
+
+    #[test]
+    fn with_a_guard_data_counts_until_it_is_dropped() {
+        let (wake_tx, _wake_rx) = kanal::bounded_async(1);
+        let released = Released::new(wake_tx, 100, 50, Some(Arc::new(())));
+        let (tx, mut rx) = body_queue(1, Arc::clone(&released));
+        tx.send(data(1, 30));
+        let Some(BodyMsg::Data(taken)) = next(&mut rx) else {
+            panic!("no data");
+        };
+        let part = taken.slice(10..20);
+        drop((taken, rx));
+        assert_eq!(released_by(&released), (0, vec![]));
+        drop(part);
+        assert_eq!(released_by(&released), (30, vec![(1, 30)]));
     }
 
     #[test]
