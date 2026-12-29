@@ -9,6 +9,8 @@
 - Fixed HTTP/1.x server possibly deadlocking when a 100 Continue would be sent but there was 4xx or 5xx error response.
 - Fixed HTTP/1.x server splitting requests that contain trailers because trailers presence wasn't declared in a request header.
 - Fixed HTTP/2 client being able to break max frame size setting on the server by setting in on the client side on SETTINGS frame.
+- Fixed an HTTP/2 upload that its handler doesn't read stopping all the other requests on the connection.
+- Fixed HTTP/2 connection and stream windows not getting back the padding of DATA frames.
 - Fixed HTTP/2 custom initial connection window size setting being applied incorrectly.
 - Fixed HTTP/2 idle timeout being applied incorrectly (timeout for any HTTP/2 server activity instead of intended HTTP/2 peer activity)
 - Fixed HTTP/3 server deadlocking on stream header read timeout ([thank you, @Iaotle](https://github.com/ferronweb/zincio-http/pull/67))

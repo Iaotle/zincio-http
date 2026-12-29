@@ -74,7 +74,7 @@ pin_project! {
             upgrade: Option<(
                 oneshot::Sender<crate::Upgraded>,
                 Arc<AtomicBool>,
-                kanal::AsyncReceiver<super::BodyMsg>,
+                super::BodyReceiver,
             )>,
         },
         Body {
@@ -107,7 +107,7 @@ impl<Fut, ResB> StreamDriver<Fut, ResB> {
         upgrade: Option<(
             oneshot::Sender<crate::Upgraded>,
             Arc<AtomicBool>,
-            kanal::AsyncReceiver<super::BodyMsg>,
+            super::BodyReceiver,
         )>,
     ) -> Self {
         Self {
@@ -299,7 +299,7 @@ where
         upgrade: &mut Option<(
             oneshot::Sender<crate::Upgraded>,
             Arc<AtomicBool>,
-            kanal::AsyncReceiver<super::BodyMsg>,
+            super::BodyReceiver,
         )>,
         cx: &mut Context<'_>,
     ) -> ServicePoll<ResB> {

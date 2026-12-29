@@ -28,7 +28,8 @@ use super::sanitize_response;
 /// How long a closing connection reads on for the peer's close ([`Connection::linger`]).
 const LINGER: Duration = Duration::from_secs(2);
 use super::stream::{
-    BodyMsg, H2Body, MalformedRequest, ParsedRequest, StreamDriver, StreamEntry, StreamMsg,
+    body_queue, BodyMsg, H2Body, MalformedRequest, ParsedRequest, Released, StreamDriver,
+    StreamEntry, StreamMsg,
 };
 use crate::early_hints::EarlyHints;
 use crate::Incoming;
@@ -189,6 +190,18 @@ pub struct Connection<Io> {
     streams: FxHashMap<u32, StreamEntry>,
     /// Connection-level DATA send window (RFC 9113 Section 6.9.1).
     conn_window: i64,
+    /// DATA the peer may still send on the connection.
+    recv_window: i64,
+    /// DATA handlers have let go of, not in a WINDOW_UPDATE yet.
+    recv_released: usize,
+    /// The window a new stream has for the peer to send in.
+    recv_stream_window: i64,
+    /// What handlers let go of since the drive loop last looked.
+    released: Option<Arc<Released>>,
+    /// Scratch buffer reused by [`Connection::return_credit`].
+    released_streams: Vec<(u32, usize)>,
+    /// More waits for a handler than it seems to keep up with: let it run.
+    behind: bool,
     /// Stream ids whose streams have ended.
     closed_streams: FxHashSet<u32>,
     /// LRU order for `closed_streams`.
@@ -268,6 +281,12 @@ where
             header_read_timeout,
             streams: FxHashMap::default(),
             conn_window: DEFAULT_CONNECTION_WINDOW_SIZE as i64,
+            recv_window: DEFAULT_CONNECTION_WINDOW_SIZE as i64,
+            recv_released: 0,
+            recv_stream_window: DEFAULT_CONNECTION_WINDOW_SIZE as i64,
+            released: None,
+            released_streams: Vec::new(),
+            behind: false,
             closed_streams: FxHashSet::default(),
             closed_order: VecDeque::new(),
             opts: ConnectionOptions::default(),
@@ -400,10 +419,22 @@ where
         {
             self.writer
                 .write_window_update(&mut self.out, 0, window_update);
+            self.recv_window += i64::from(window_update);
         }
+        // Until the peer has our SETTINGS, it may go by the protocol's default.
+        self.recv_stream_window = i64::from(
+            self.opts
+                .initial_stream_window_size
+                .max(DEFAULT_CONNECTION_WINDOW_SIZE),
+        );
         self.flush().await?;
 
         let (wake_tx, wake_rx) = kanal::bounded_async(1);
+        self.released = Some(Released::new(
+            wake_tx.clone(),
+            self.connection_step(),
+            self.stream_step(),
+        ));
         self.wake_tx = Some(wake_tx);
         self.out.reserve(8 * 1024);
         self.frame_buffer.reserve(1024);
@@ -413,6 +444,12 @@ where
         let mut close = false;
         let mut idle_sleep = self.opts.idle_timeout.map(zincio::time::sleep);
         while !close && !((self.graceful || self.peer_goaway) && self.streams.is_empty()) {
+            // Here as well: a wake is lost when it comes while an event is handled.
+            self.return_credit();
+            self.flush().await?;
+            if std::mem::take(&mut self.behind) {
+                yield_now().await;
+            }
             let wake_recv = wake_rx.recv().fuse();
             let read = tokio::io::AsyncReadExt::read(&mut self.io, &mut buf).fuse();
 
@@ -483,6 +520,7 @@ where
                     self.decoder.extend(&buf[..n]);
                     close = self.process_frames(&request_fn).await?;
                     self.drain_outbound();
+                    self.return_credit();
                     self.flush().await?;
                     if let (Some(s), Some(t)) = (&mut idle_sleep, self.opts.idle_timeout) {
                         s.reset(std::time::Instant::now() + t);
@@ -495,6 +533,7 @@ where
                     let _ = wake_rx.drain_into(&mut wake_rx_drain);
                     wake_rx_drain.clear();
                     self.drain_outbound();
+                    self.return_credit();
                     self.flush().await?;
                 }
                 _ = shutdown_fut => {
@@ -602,7 +641,7 @@ where
                         self.drain_pending_data(None);
                     }
                 }
-                Frame::Settings { ack: true, .. } => {}
+                Frame::Settings { ack: true, .. } => self.handle_settings_ack(),
                 Frame::Ping {
                     ack: false,
                     payload,
@@ -633,8 +672,9 @@ where
                     stream_id,
                     end_stream,
                     data,
+                    flow_len,
                 } => {
-                    self.handle_data_frame(stream_id, end_stream, data).await;
+                    self.handle_data_frame(stream_id, end_stream, data, flow_len);
                 }
                 Frame::Reset {
                     stream_id,
@@ -656,7 +696,7 @@ where
             // field block per frame arrival; act on it while the
             // handler closure is in scope.
             if let Some(id) = self.take_complete_block() {
-                self.finalize_field_block(id, request_fn).await;
+                self.finalize_field_block(id, request_fn);
             }
             if self.closing {
                 self.flush().await?;
@@ -665,6 +705,19 @@ where
         }
     }
 }
+/// Lets the other tasks of this thread run once.
+async fn yield_now() {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if std::mem::replace(&mut yielded, true) {
+            return Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
+}
+
 /// A boxed response body: the handler's body type is erased at the
 /// stream boundary so `Connection` stays monomorphic.
 struct ConnBody {
@@ -768,6 +821,8 @@ enum StreamDataState {
     Bad,
     /// More data than the request's `content-length`.
     TooLong,
+    /// More data than the stream's window allowed.
+    Overrun,
     Gone,
     Ok,
 }
@@ -776,3 +831,5 @@ mod handlers;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod window_tests;
