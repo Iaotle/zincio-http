@@ -7,20 +7,12 @@ use http_body_util::BodyExt;
 use tokio::io::AsyncWriteExt;
 
 use crate::{
-    h1::{write_chunk_size, Http1Write, ZerocopyResponse, ZerocopySend, WRITE_BUF_BATCH_THRESHOLD},
+    h1::{
+        get_date_header_value, write_chunk_size, Http1Write, ZerocopyResponse, ZerocopySend,
+        WRITE_BUF_BATCH_THRESHOLD,
+    },
     Http1Options,
 };
-
-/// A Content-Length value: an empty body's (redirects, 304s) is the static `0` rather
-/// than a buffer the number is formatted into (edge#10); the bytes are the same.
-#[inline]
-fn length_value(n: u64) -> HeaderValue {
-    if n == 0 {
-        HeaderValue::from_static("0")
-    } else {
-        n.into()
-    }
-}
 
 impl<Io> Http1Write<Io>
 where
@@ -40,53 +32,46 @@ where
         options: &Http1Options,
         cached_headers: &std::cell::RefCell<Option<HeaderMap>>,
     ) -> Result<(), std::io::Error> {
-        // What the head needs from the response's headers, in one pass instead of a
-        // lookup (a hash of the name) for each (edge#10): whether it has a Date, and its
-        // first Content-Length and Transfer-Encoding, as `HeaderMap::get` gives them.
-        let (mut has_date, mut length, mut encoding) = (false, None, None);
-        for (name, value) in response.headers() {
-            if *name == header::DATE {
-                has_date = true;
-            } else if *name == header::CONTENT_LENGTH {
-                length = length.or(Some(value));
-            } else if *name == header::TRANSFER_ENCODING {
-                encoding = encoding.or(Some(value));
+        // Date header
+        if options.send_date_header {
+            let headers = response.headers_mut();
+            if !headers.contains_key(header::DATE) {
+                headers.insert(header::DATE, get_date_header_value());
             }
         }
-        let add_date = options.send_date_header && !has_date;
-        // If the body has a size hint, the Content-Length when it is not set
-        let add_length = match response.body().size_hint().exact() {
-            Some(n) if length.is_none() => Some(n),
-            _ => None,
-        };
+
+        // If the body has a size hint, set the Content-Length header if it's not already set
+        if let Some(suggested_content_length) = response.body().size_hint().exact() {
+            let headers = response.headers_mut();
+            if !headers.contains_key(header::CONTENT_LENGTH) {
+                let value = match suggested_content_length {
+                    0 => HeaderValue::from_static("0"),
+                    length => length.into(),
+                };
+                headers.insert(header::CONTENT_LENGTH, value);
+            }
+        }
+
         // Responses with trailers require chunked encoding.
         let chunked = write_trailers
-            || match encoding {
-                Some(v) => v.to_str().ok().is_some_and(|s| {
-                    s.split(',')
-                        .any(|s| s.trim().eq_ignore_ascii_case("chunked"))
-                }),
-                None => {
-                    add_length.is_none()
-                        && length
-                            .and_then(|v| v.to_str().ok())
-                            .is_none_or(|s| s.parse::<u64>().is_err())
-                }
-            };
+            || response
+                .headers()
+                .get(header::TRANSFER_ENCODING)
+                .map(|v| {
+                    v.to_str().ok().is_some_and(|s| {
+                        s.split(',')
+                            .any(|s| s.trim().eq_ignore_ascii_case("chunked"))
+                    })
+                })
+                .unwrap_or_else(|| {
+                    response
+                        .headers()
+                        .get(header::CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .is_none_or(|s| s.parse::<u64>().is_err())
+                });
 
-        // The Date and Content-Length the head adds go after the response's own headers,
-        // where inserting them into the map put them; a chunked response, which changes
-        // the map further, has them inserted as before.
-        let (date, added_length) = if chunked {
-            if add_date {
-                let date = self.get_date_header_value();
-                response.headers_mut().insert(header::DATE, date);
-            }
-            if let Some(n) = add_length {
-                response
-                    .headers_mut()
-                    .insert(header::CONTENT_LENGTH, length_value(n));
-            }
+        if chunked {
             response.headers_mut().insert(
                 header::TRANSFER_ENCODING,
                 HeaderValue::from_static("chunked"),
@@ -96,15 +81,10 @@ where
                 .remove(header::CONTENT_LENGTH)
                 .is_some()
             {}
-            (false, None)
-        } else {
-            (add_date, add_length)
-        };
+        }
 
         let content_length = if chunked {
             None
-        } else if let Some(n) = added_length {
-            Some(n)
         } else {
             response
                 .headers()
@@ -149,19 +129,6 @@ where
             head.extend_from_slice(name.as_str().as_bytes());
             head.extend_from_slice(b": ");
             head.extend_from_slice(value.as_bytes());
-            head.extend_from_slice(b"\r\n");
-        }
-        if date {
-            // This thread's value, copied into the head without a clone of it.
-            crate::date::with_thread_date(std::time::SystemTime::now(), |value| {
-                head.extend_from_slice(b"date: ");
-                head.extend_from_slice(value.map_or(&b""[..], HeaderValue::as_bytes));
-                head.extend_from_slice(b"\r\n");
-            });
-        }
-        if let Some(n) = added_length {
-            head.extend_from_slice(b"content-length: ");
-            head.extend_from_slice(length_value(n).as_bytes());
             head.extend_from_slice(b"\r\n");
         }
         head.extend_from_slice(b"\r\n");

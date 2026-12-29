@@ -15,7 +15,7 @@ use http_body::Body;
 use kanal::AsyncReceiver;
 use memchr::memmem;
 
-use crate::{h1::Http1Read, Http1Options, Incoming};
+use crate::{h1::Http1Read, Http1Options};
 
 /// Coordinates `100 Continue` between the request-body consumer and the
 /// socket reader.
@@ -371,16 +371,8 @@ where
         &mut self,
         options: &Http1Options,
         cached_headers: &std::cell::RefCell<Option<HeaderMap>>,
-    ) -> Result<
-        Option<(
-            Request<Incoming>,
-            Option<kanal::AsyncSender<Result<http_body::Frame<bytes::Bytes>, std::io::Error>>>,
-            Option<Arc<ContinueSignal>>,
-            HeadFacts,
-        )>,
-        std::io::Error,
-    > {
-        let (request, body_tx, send_continue_body, facts) = {
+    ) -> Result<Option<(Request<()>, Option<Arc<ContinueSignal>>)>, std::io::Error> {
+        let (request, send_continue_body) = {
             let Some((head, headers)) = self.get_head(options).await? else {
                 return Ok(None);
             };
@@ -428,10 +420,10 @@ where
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
             }
             if let Some(path) = req.path {
-                // The head's own bytes, not a copy; parsed as `from_str` does.
-                let start = path.as_ptr() as usize - head.as_ptr() as usize;
-                *request.uri_mut() = Uri::from_maybe_shared(head.slice(start..start + path.len()))
-                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                let path_start = path.as_ptr() as usize - head.as_ptr() as usize;
+                *request.uri_mut() =
+                    Uri::from_maybe_shared(head.slice(path_start..(path_start + path.len())))
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
             }
             let mut header_map = cached_headers.borrow_mut().take().unwrap_or_default();
             header_map.clear();
@@ -439,13 +431,11 @@ where
             if additional_capacity > 0 {
                 header_map.reserve(additional_capacity);
             }
-            let mut facts = HeadFacts::default();
             for header in req.headers {
                 if header == &httparse::EMPTY_HEADER {
                     // No more headers...
                     break;
                 }
-                facts.note(header.name, header.value);
                 let name = HeaderName::from_bytes(header.name.as_bytes())
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
                 let value_start = header.value.as_ptr() as usize - head.as_ptr() as usize;
@@ -458,115 +448,11 @@ where
                 };
                 header_map.append(name, value);
             }
-            // A channel for the body only when there is one: a request without a body is
-            // most of them, and the channel is an allocation and its drop (edge#10). The
-            // same rules as the connection's (`chunked`, `Content-Length`).
-            let has_body = facts.chunked || facts.content_length.is_some_and(|len| len > 0);
             *request.headers_mut() = header_map;
-            let (body_tx, body_rx) = if has_body {
-                let (tx, rx) = kanal::bounded_async(2);
-                (Some(tx), Some(rx))
-            } else {
-                (None, None)
-            };
-            let request = request.map(|()| {
-                Incoming::H1(Http1Body {
-                    inner_fut: None,
-                    inner: body_rx.map(Arc::new),
-                    send_continue_body: send_continue_body.clone(),
-                })
-            });
 
-            (request, body_tx, send_continue_body, facts)
+            (request, send_continue_body)
         };
-        Ok(Some((request, body_tx, send_continue_body, facts)))
-    }
-}
-
-/// What the connection needs to know of a request's head, noted while the head is
-/// parsed instead of looked up in its `HeaderMap` afterwards: six lookups, each a hash
-/// of the name, per request (iaotle/edge#10). Each value is the first such header's,
-/// read as `HeaderMap::get(..).to_str()` reads it, so the outcome is the same.
-#[derive(Default, Clone, Copy)]
-pub(crate) struct HeadFacts {
-    /// `Connection` names `close`.
-    pub(crate) close: bool,
-    /// `Connection` names `keep-alive`.
-    pub(crate) keep_alive: bool,
-    /// `Content-Length`, when it parses.
-    pub(crate) content_length: Option<u64>,
-    /// `Content-Length` is not a number, or `Transfer-Encoding` not text: the
-    /// request is refused (RFC 9112 6.3).
-    pub(crate) malformed: bool,
-    /// `Transfer-Encoding` names `chunked`.
-    pub(crate) chunked: bool,
-    /// `Trailer` is there and not empty.
-    pub(crate) has_trailers: bool,
-    /// `TE` names `trailers`.
-    pub(crate) write_trailers: bool,
-    /// There is an `Upgrade` header.
-    pub(crate) upgrade: bool,
-    /// Which of the names above have been seen (only the first of each counts).
-    seen: u8,
-}
-
-/// A header value as `HeaderValue::to_str` gives it: `None` unless every byte is visible
-/// ASCII or a tab.
-#[inline]
-fn visible(value: &[u8]) -> Option<&str> {
-    if value.iter().all(|&b| (32..127).contains(&b) || b == b'\t') {
-        std::str::from_utf8(value).ok()
-    } else {
-        None
-    }
-}
-
-#[inline]
-fn names(value: &[u8], token: &str) -> bool {
-    visible(value).is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
-}
-
-impl HeadFacts {
-    #[inline]
-    fn first(&mut self, bit: u8) -> bool {
-        let first = self.seen & bit == 0;
-        self.seen |= bit;
-        first
-    }
-
-    /// Notes one header of the request's head.
-    #[inline]
-    pub(crate) fn note(&mut self, name: &str, value: &[u8]) {
-        match name.len() {
-            10 if name.eq_ignore_ascii_case("connection") && self.first(1) => {
-                if let Some(v) = visible(value) {
-                    for t in v.split(',') {
-                        let t = t.trim();
-                        self.close |= t.eq_ignore_ascii_case("close");
-                        self.keep_alive |= t.eq_ignore_ascii_case("keep-alive");
-                    }
-                }
-            }
-            14 if name.eq_ignore_ascii_case("content-length") && self.first(2) => {
-                // `parse` would take a sign.
-                self.content_length = visible(value)
-                    .filter(|v| v.as_bytes().first().is_some_and(u8::is_ascii_digit))
-                    .and_then(|v| v.parse::<u64>().ok());
-                self.malformed |= self.content_length.is_none();
-            }
-            17 if name.eq_ignore_ascii_case("transfer-encoding") && self.first(4) => {
-                self.chunked = names(value, "chunked");
-                self.malformed |= visible(value).is_none();
-            }
-            7 if name.eq_ignore_ascii_case("trailer") && self.first(8) => {
-                self.has_trailers = visible(value).is_some_and(|s| !s.is_empty());
-            }
-            7 if name.eq_ignore_ascii_case("upgrade") => self.upgrade = true,
-            2 if name.eq_ignore_ascii_case("te") && self.first(16) => {
-                self.write_trailers = names(value, "trailers");
-            }
-            _ => {}
-        }
+        Ok(Some((request, send_continue_body)))
     }
 }
 
@@ -583,10 +469,23 @@ pub(crate) struct Http1Body {
             >,
         >,
     >,
-    /// `None` for a request without a body: it ends at once. In an `Arc`, so
-    /// the borrow holds when the body moves.
+    // In an `Arc`, so the borrow holds when the body moves; `None` without a body.
     inner: Option<Arc<AsyncReceiver<Result<http_body::Frame<bytes::Bytes>, std::io::Error>>>>,
     send_continue_body: Option<Arc<ContinueSignal>>,
+}
+
+impl Http1Body {
+    #[inline]
+    pub(crate) fn new(
+        receiver: Option<AsyncReceiver<Result<http_body::Frame<bytes::Bytes>, std::io::Error>>>,
+        send_continue_body: Option<Arc<ContinueSignal>>,
+    ) -> Self {
+        Self {
+            inner_fut: None,
+            inner: receiver.map(Arc::new),
+            send_continue_body,
+        }
+    }
 }
 
 impl Body for Http1Body {
@@ -654,11 +553,7 @@ mod tests {
     fn a_pending_wait_survives_moving_the_body() {
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let (tx, rx) = kanal::bounded_async(2);
-        let mut body = Box::new(Http1Body {
-            inner_fut: None,
-            inner: Some(Arc::new(rx)),
-            send_continue_body: None,
-        });
+        let mut body = Box::new(Http1Body::new(Some(rx), None));
         assert!(Pin::new(&mut *body).poll_frame(&mut cx).is_pending());
 
         let moved = *body;

@@ -35,6 +35,12 @@ use crate::{
 const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 const WRITE_BUF_BATCH_THRESHOLD: usize = 16384;
 
+thread_local! {
+    /// The `Date` value shared by the HTTP/1.x connections of this thread
+    static DATE_HEADER_VALUE_CACHED: RefCell<Option<(HeaderValue, std::time::SystemTime)>> =
+        const { RefCell::new(None) };
+}
+
 /// An HTTP/1.x connection handler.
 ///
 /// `Http1` wraps an async I/O stream (`Io`) and provides a complete
@@ -231,71 +237,38 @@ where
         Z: ZerocopySend<Io>,
     {
         let mut keep_alive = true;
-        // For the whole connection, instead of a new timer and a new wait on the token
-        // for each request (a heap push and a cancel, a waiter registered and removed
-        // under the token's lock, iaotle/edge#10): the token's wait, and a timer that
-        // is moved on to each request's deadline only when it fires before it.
-        let mut cancelled = self
-            .cancel_token
-            .clone()
-            .map(|token| Box::pin(token.cancelled_owned()));
-        let mut header_timer: Option<std::pin::Pin<Box<zincio::time::Sleep>>> = None;
 
         while keep_alive {
-            let deadline = self
-                .options
-                .header_read_timeout
-                .map(|timeout| std::time::Instant::now() + timeout);
-            let timer = match (deadline, &mut header_timer) {
-                (None, _) => None,
-                (Some(_), Some(timer)) => Some(timer),
-                (Some(deadline), slot @ None) => {
-                    Some(slot.insert(Box::pin(zincio::time::sleep_until(deadline))))
-                }
-            };
-            // As `timeout(header_read_timeout, token.run_until_cancelled(read_request()))`
-            // did, but the head first: a head that has come is served even when the token
-            // was cancelled meanwhile (it was dropped unanswered), and a wake-up by the
-            // head costs no look at the token, which takes its lock. Then the token, then
-            // the time; without a timeout, the head alone.
-            let outcome: Result<Option<_>, ()> = {
-                let read = self
-                    .read
-                    .get_mut()
-                    .read_request(&self.options, &self.cached_headers);
-                let mut read = std::pin::pin!(read);
-                match (timer, deadline) {
-                    (Some(timer), Some(deadline)) => {
-                        std::future::poll_fn(|cx| {
-                            use std::future::Future as _;
-                            if let std::task::Poll::Ready(read) = read.as_mut().poll(cx) {
-                                return std::task::Poll::Ready(Ok(Some(read)));
-                            }
-                            if let Some(cancelled) = cancelled.as_mut() {
-                                if cancelled.as_mut().poll(cx).is_ready() {
-                                    return std::task::Poll::Ready(Ok(None));
-                                }
-                            }
-                            if timer.as_mut().poll(cx).is_ready() {
-                                if std::time::Instant::now() >= deadline {
-                                    return std::task::Poll::Ready(Err(()));
-                                }
-                                // An earlier request's deadline: on to this one's. Due
-                                // within the timer's resolution, it is due now, as a new
-                                // timeout's sleep would be.
-                                timer.as_mut().reset(deadline);
-                                if timer.as_mut().poll(cx).is_ready() {
-                                    return std::task::Poll::Ready(Err(()));
-                                }
-                            }
-                            std::task::Poll::Pending
-                        })
-                        .await
+            let (mut request, send_continue_body) = match if let Some(timeout) =
+                self.options.header_read_timeout
+            {
+                zincio::time::timeout(timeout, async {
+                    if let Some(token) = self.cancel_token.clone() {
+                        token
+                            .run_until_cancelled(
+                                self.read
+                                    .get_mut()
+                                    .read_request(&self.options, &self.cached_headers),
+                            )
+                            .await
+                    } else {
+                        Some(
+                            self.read
+                                .get_mut()
+                                .read_request(&self.options, &self.cached_headers)
+                                .await,
+                        )
                     }
-                    _ => Ok(Some(read.await)),
-                }
-            };
-            let (mut request, body_tx, send_continue_body, facts) = match outcome {
+                })
+                .await
+            } else {
+                Ok(Some(
+                    self.read
+                        .get_mut()
+                        .read_request(&self.options, &self.cached_headers)
+                        .await,
+                ))
+            } {
                 Ok(Some(Ok(Some(d)))) => d,
                 Ok(Some(Ok(None))) => {
                     return Ok(());
@@ -378,16 +351,47 @@ where
                 }
             };
 
-            // The request's Connection, Content-Length, Transfer-Encoding, Trailer, TE and
-            // Upgrade, as noted while its head was parsed (edge#10).
-            keep_alive =
-                !facts.close && (facts.keep_alive || request.version() == http::Version::HTTP_11);
+            // Connection header detection
+            let connection_header_split = request
+                .headers()
+                .get(header::CONNECTION)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.split(",").map(|v| v.trim()));
+            let is_connection_close = connection_header_split
+                .clone()
+                .is_some_and(|mut split| split.any(|v| v.eq_ignore_ascii_case("close")));
+            let is_connection_keep_alive = connection_header_split
+                .is_some_and(|mut split| split.any(|v| v.eq_ignore_ascii_case("keep-alive")));
+            keep_alive = !is_connection_close
+                && (is_connection_keep_alive || request.version() == http::Version::HTTP_11);
 
             let version = request.version();
             let is_head = request.method() == http::Method::HEAD; // Used to inhibit body sending (to keep HTTP protocol compliance)
             let is_100_continue = send_continue_body.is_some();
 
-            if facts.malformed {
+            // Content-Length header
+            let maybe_content_length = request
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .map(|v| {
+                    v.to_str()
+                        .ok()
+                        .filter(|v| v.bytes().next().is_some_and(|c| c.is_ascii_digit()))
+                        .and_then(|v| v.parse::<u64>().ok())
+                })
+                .unwrap_or(Some(0));
+            let maybe_chunked = request
+                .headers()
+                .get(header::TRANSFER_ENCODING)
+                .map(|v| v.to_str().ok())
+                .map_or(Some(false), |v| {
+                    v.map(|v| {
+                        v.split(',')
+                            .any(|v| v.trim().eq_ignore_ascii_case("chunked"))
+                    })
+                });
+            let (Some(content_length), Some(chunked)) = (maybe_content_length, maybe_chunked)
+            else {
                 // RFC 9112 would lead to rejection of malformed Content-Length and Transfer-Encoding
                 if let Ok(mut response) = error_fn(http::StatusCode::BAD_REQUEST).await {
                     response
@@ -412,9 +416,7 @@ where
                     std::io::ErrorKind::InvalidData,
                     "malformed content length or transfer encoding",
                 ));
-            }
-            let content_length = facts.content_length.unwrap_or(0);
-            let chunked = facts.chunked;
+            };
             if chunked {
                 if content_length != 0 {
                     // CL/TE ambiguity (although Content-Length: 0 with Transfer-Encoding is tolerated
@@ -445,28 +447,38 @@ where
                 }
                 request.headers_mut().remove(header::CONTENT_LENGTH); // prevent ambiguity from being passed on into server
             }
-            let has_trailers = facts.has_trailers;
-            let write_trailers = facts.write_trailers;
+            let (body_tx, body_rx) = (chunked || content_length > 0)
+                .then(|| kanal::bounded_async(2))
+                .unzip();
+            let mut request =
+                request.map(|()| Incoming::H1(Http1Body::new(body_rx, send_continue_body.clone())));
+            let has_trailers = request
+                .headers()
+                .get(header::TRAILER)
+                .map(|v| v.to_str().ok().is_some_and(|s| !s.is_empty()))
+                .unwrap_or(false);
+            let write_trailers = request
+                .headers()
+                .get(header::TE)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| {
+                    v.split(',')
+                        .any(|v| v.trim().eq_ignore_ascii_case("trailers"))
+                })
+                .unwrap_or(false);
 
-            // Install HTTP upgrade, for a request that asks for one (RFC 9110 7.8: a server
-            // switches only to a protocol the request's Upgrade header names). Most do not,
-            // and the channel, its two Arcs and the extension are four allocations (edge#10).
-            let upgrade = facts.upgrade.then(|| {
-                let (upgrade_tx, upgrade_rx) = oneshot::async_channel();
-                let upgrade = Upgrade::new(upgrade_rx);
-                let upgraded = std::sync::Arc::clone(&upgrade.upgraded);
-                request.extensions_mut().insert(upgrade);
-                (upgrade_tx, upgraded)
-            });
+            // Install HTTP upgrade, only for a request that can ask for one
+            let upgrade = (request.headers().contains_key(header::UPGRADE)
+                || request.method() == http::Method::CONNECT)
+                .then(|| {
+                    let (upgrade_tx, upgrade_rx) = oneshot::async_channel();
+                    let upgrade = Upgrade::new(upgrade_rx);
+                    let upgraded = std::sync::Arc::clone(&upgrade.upgraded);
+                    request.extensions_mut().insert(upgrade);
+                    (upgrade_tx, upgraded)
+                });
 
-            // Most requests have no body, no 100-continue and no early hints: then the
-            // handler's future is awaited alone, without the selects that read the body
-            // and send hints beside it (edge#10).
-            let handler_alone = body_tx.is_none()
-                && send_continue_body.is_none()
-                && !self.options.enable_early_hints;
-
-            let continue_sent = RefCell::new(false);
+            let continue_sent = Rc::new(RefCell::new(false));
 
             // Had to wrap it in scope because of the body read stack-allocated and pinned future...
             let was_upgraded = {
@@ -507,12 +519,7 @@ where
                     None
                 };
 
-                let (mut response, read_body_fut) = if handler_alone {
-                    let response = request_fn(request)
-                        .await
-                        .map_err(|e| std::io::Error::other(e.to_string()))?;
-                    (response, None)
-                } else {
+                let (mut response, read_body_fut) = {
                     let mut write_self = self.write.borrow_mut();
                     let body_obtained = Rc::new(RefCell::new(false));
 
@@ -618,11 +625,10 @@ where
                     (response, read_body_fut)
                 };
 
-                // One lookup of the response's Connection for both questions below (edge#10).
-                let response_connection = response.headers().get(header::CONNECTION);
-                let has_connection = response_connection.is_some();
                 if keep_alive
-                    && response_connection
+                    && response
+                        .headers()
+                        .get(header::CONNECTION)
                         .and_then(|v| v.to_str().ok())
                         .is_some_and(|s| {
                             s.split(",").any(|t| t.trim().eq_ignore_ascii_case("close"))
@@ -641,12 +647,16 @@ where
                         .headers_mut()
                         .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
                 } else if keep_alive {
-                    if version == Version::HTTP_10 || has_connection {
+                    if version == Version::HTTP_10
+                        || response.headers().contains_key(header::CONNECTION)
+                    {
                         response
                             .headers_mut()
                             .insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
                     }
-                } else if version == Version::HTTP_11 || has_connection {
+                } else if version == Version::HTTP_11
+                    || response.headers().contains_key(header::CONNECTION)
+                {
                     response
                         .headers_mut()
                         .insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -663,17 +673,18 @@ where
                         &self.options,
                         &self.cached_headers,
                     );
-                    if let Some(read_body_fut) = read_body_fut {
-                        let res_write_fut_pin = std::pin::pin!(res_write_fut);
-                        let (written, drained) =
-                            futures_util::future::join(res_write_fut_pin, read_body_fut).await;
-                        written?;
-                        // A body that broke off leaves no telling where the next request
-                        // starts: the connection ends here.
-                        drained?;
-                    } else {
-                        res_write_fut.await?;
-                    }
+                    let res_write_fut_pin = std::pin::pin!(res_write_fut);
+                    let read_body_fut_opt = async move {
+                        if let Some(read_body_fut) = read_body_fut {
+                            read_body_fut.await
+                        } else {
+                            Ok(())
+                        }
+                    };
+                    let read_body_fut_opt_pin = std::pin::pin!(read_body_fut_opt);
+                    futures_util::future::join(res_write_fut_pin, read_body_fut_opt_pin)
+                        .await
+                        .0?;
                 }
 
                 was_upgraded
@@ -706,17 +717,11 @@ where
     }
 }
 
-impl<Io> Http1Write<Io>
-where
-    Io: tokio::io::AsyncWrite + Unpin + 'static,
-{
-    #[inline]
-    fn get_date_header_value(&mut self) -> HeaderValue {
-        crate::date::with_thread_date(std::time::SystemTime::now(), |date| {
-            date.cloned()
-                .unwrap_or_else(|| HeaderValue::from_static(""))
-        })
-    }
+#[inline]
+fn get_date_header_value() -> HeaderValue {
+    DATE_HEADER_VALUE_CACHED
+        .with_borrow_mut(|cache| crate::date::cached_date_at(cache, std::time::SystemTime::now()))
+        .unwrap_or_else(|| HeaderValue::from_static(""))
 }
 
 impl<Io> Http1Read<Io>
@@ -890,15 +895,13 @@ fn search_header_body_separator(slice: &[u8]) -> Option<(usize, usize)> {
         // Slice too short
         return None;
     }
-    // From line end to line end instead of byte by byte: either
-    // separator holds a `\n`, at its second byte (`\r\n\r\n`) or its first (`\n\n`),
-    // so the first match is found at the first line end that has one.
-    for j in memchr::memchr_iter(b'\n', slice) {
-        if j > 0 && slice[j - 1] == b'\r' && slice.get(j + 1..j + 3) == Some(&b"\r\n"[..]) {
-            return Some((j - 1, 4));
+    // Both separators have a `\n` as their first or second byte
+    for i in memchr::memchr_iter(b'\n', slice) {
+        if i > 0 && slice[i - 1] == b'\r' && slice.get(i + 1..i + 3) == Some(&b"\r\n"[..]) {
+            return Some((i - 1, 4));
         }
-        if slice.get(j + 1) == Some(&b'\n') {
-            return Some((j, 2));
+        if slice.get(i + 1) == Some(&b'\n') {
+            return Some((i, 2));
         }
     }
     None
@@ -923,39 +926,36 @@ fn write_chunk_size(dst: &mut [u8; 18], len: usize) -> &[u8] {
 }
 
 #[cfg(test)]
-mod separator_tests {
-    /// The byte-by-byte search the one above replaced.
-    fn bytewise(slice: &[u8]) -> Option<(usize, usize)> {
-        if slice.len() < 2 {
-            return None;
-        }
-        for (i, b) in slice.iter().copied().enumerate() {
-            if b == b'\r' {
-                if slice[i + 1..].chunks(3).next() == Some(&b"\n\r\n"[..]) {
-                    return Some((i, 4));
-                }
-            } else if b == b'\n' && slice.get(i + 1) == Some(&b'\n') {
-                return Some((i, 2));
+mod tests {
+    use super::search_header_body_separator;
+
+    /// The first separator, looked for at each position
+    fn separator_by_position(slice: &[u8]) -> Option<(usize, usize)> {
+        (0..slice.len()).find_map(|i| {
+            if slice[i..].starts_with(b"\r\n\r\n") {
+                Some((i, 4))
+            } else if slice[i..].starts_with(b"\n\n") {
+                Some((i, 2))
+            } else {
+                None
             }
-        }
-        None
+        })
     }
 
-    /// Every string of up to nine bytes from `\r`, `\n` and `a`.
     #[test]
-    fn finds_what_the_bytewise_search_found() {
-        let alphabet = *b"\r\na";
+    fn separator_search_finds_the_first_separator() {
+        // Every string of up to nine bytes of `\r`, `\n` and `a`
         for len in 0..=9u32 {
             for mut n in 0..3usize.pow(len) {
-                let mut s = Vec::new();
+                let mut head = Vec::new();
                 for _ in 0..len {
-                    s.push(alphabet[n % 3]);
+                    head.push(b"\r\na"[n % 3]);
                     n /= 3;
                 }
                 assert_eq!(
-                    super::search_header_body_separator(&s),
-                    bytewise(&s),
-                    "{s:?}"
+                    search_header_body_separator(&head),
+                    separator_by_position(&head),
+                    "{head:?}"
                 );
             }
         }
