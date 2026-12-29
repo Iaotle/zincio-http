@@ -19,7 +19,7 @@ use super::BodyMsg;
 
 /// More than this waits only in buffers of its own, not in the shared read buffer.
 const BACKLOG: usize = 64 << 10;
-/// Shorter frames are put together when they have to wait.
+/// Shorter frames are copied and put together, for the same reason.
 const SHORT: usize = 4 << 10;
 
 /// The request body bytes handlers have let go of since the connection last looked.
@@ -185,8 +185,7 @@ impl BodySender {
             match msg {
                 BodyMsg::Data(data) => {
                     state.bytes += data.len();
-                    let alone = state.messages.is_empty();
-                    if state.bytes > BACKLOG || (data.len() < SHORT && !alone) {
+                    if state.bytes > BACKLOG || data.len() < SHORT {
                         gather(&mut state.messages, &data);
                     } else {
                         state
@@ -336,14 +335,13 @@ mod tests {
     fn credit_comes_back_only_for_what_was_taken() {
         let (released, wake_rx, tx, mut rx) = queue();
         assert_eq!(tx.send(data(1, 30)), Some(30));
-        assert_eq!(tx.send(data(2, 40)), Some(70));
         assert_eq!(released_by(&released), (0, vec![]));
-
         assert!(matches!(next(&mut rx), Some(BodyMsg::Data(d)) if d == vec![1; 30]));
         assert!(
             !matches!(wake_rx.try_recv(), Ok(Some(()))),
             "too little to say"
         );
+        assert_eq!(tx.send(data(2, 40)), Some(40));
         assert!(matches!(next(&mut rx), Some(BodyMsg::Data(d)) if d == vec![2; 40]));
         assert!(matches!(wake_rx.try_recv(), Ok(Some(()))));
         assert_eq!(released_by(&released), (70, vec![(1, 70)]));
