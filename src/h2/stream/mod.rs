@@ -20,6 +20,7 @@ use super::hpack::Header;
 use crate::early_hints::EarlyHintsReceiver;
 use crate::request::{field_name, is_invalid_field, parse_content_length};
 use crate::Protocol;
+pub(crate) use body_queue::{body_queue, BodyReceiver, BodySender, Released};
 
 /// Messages the connection task sends to a stream task: request body
 /// frames and terminal signals.
@@ -64,7 +65,7 @@ pub(crate) enum StreamMsg {
 pub(crate) struct StreamEntry {
     /// Request body delivery (receiver lives in the task's [`H2Body`]).
     /// `None` when the request ended with HEADERS (typical GET).
-    pub(crate) body_tx: Option<kanal::AsyncSender<BodyMsg>>,
+    pub(crate) body_tx: Option<BodySender>,
     /// Peer RST_STREAM notifications (receiver lives in the task).
     pub(crate) reset_tx: kanal::AsyncSender<u32>,
     /// Outbound response messages (sender lives in the task).
@@ -73,7 +74,7 @@ pub(crate) struct StreamEntry {
     pub(crate) msg_tx: Option<kanal::AsyncSender<StreamMsg>>,
     /// Receiver half for the request body; moved out when the task
     /// spawns (the H2Body hands it to the user).
-    pub(crate) body_rx: Option<kanal::AsyncReceiver<BodyMsg>>,
+    pub(crate) body_rx: Option<BodyReceiver>,
     /// Receiver half for peer resets; moved out when the task spawns.
     pub(crate) reset_rx: Option<kanal::AsyncReceiver<u32>>,
     /// Wakes the drive loop when the task's channel is full.
@@ -103,6 +104,10 @@ pub(crate) struct StreamEntry {
     /// Server-side flow-control window for this stream (RFC 9113
     /// Section 6.9): DATA payloads we may still send.
     pub(crate) send_window: i64,
+    /// DATA the peer may still send on this stream.
+    pub(crate) recv_window: i64,
+    /// DATA the handler has let go of, not in a WINDOW_UPDATE yet.
+    pub(crate) recv_released: usize,
     /// DATA chunks queued because the peer's flow-control window ran
     /// out. Each entry is `(bytes, end_stream)`.
     pub(crate) pending_data: VecDeque<(Bytes, bool)>,
@@ -144,6 +149,8 @@ impl StreamEntry {
             trailers_seen: false,
             task_done: false,
             send_window: 65535,
+            recv_window: 65535,
+            recv_released: 0,
             pending_data: VecDeque::new(),
             deficit: 0,
             header_list_size: 0,
@@ -165,16 +172,16 @@ impl StreamEntry {
         std::mem::take(&mut self.field_block)
     }
 
-    /// Forwards a request body message to the handler's body. A handler that
-    /// let the body go reads no more of it: the message is discarded, with
-    /// the sender, and the stream stays for its response.
+    /// Forwards a request body message and returns the bytes of DATA that wait
+    /// for the handler, or `None` when it let the body go: then the message is
+    /// discarded, and the stream stays for its response.
     #[inline]
-    pub(crate) async fn send_body(&mut self, msg: BodyMsg) {
-        if let Some(tx) = &self.body_tx {
-            if tx.send(msg).await.is_err() {
-                self.body_tx = None;
-            }
+    pub(crate) fn send_body(&mut self, msg: BodyMsg) -> Option<usize> {
+        let waiting = self.body_tx.as_ref()?.send(msg);
+        if waiting.is_none() {
+            self.body_tx = None;
         }
+        waiting
     }
 
     #[inline]
@@ -237,23 +244,16 @@ impl ResetWatch {
 
 /// The request body type exposed as `Incoming::H2`.
 pub(crate) struct H2Body {
-    // Borrows `inner`, so it is declared (and dropped) first.
-    inner_fut: Option<Pin<Box<kanal::ReceiveFuture<'static, BodyMsg>>>>,
-    // In an `Arc`, so the borrow holds when the body moves.
-    inner: Arc<kanal::AsyncReceiver<BodyMsg>>,
+    inner: BodyReceiver,
     send_continue_body: Option<Arc<AtomicBool>>,
     ended: bool,
 }
 
 impl H2Body {
     #[inline]
-    pub(crate) fn new(
-        rx: kanal::AsyncReceiver<BodyMsg>,
-        send_continue_body: Option<Arc<AtomicBool>>,
-    ) -> Self {
+    pub(crate) fn new(rx: BodyReceiver, send_continue_body: Option<Arc<AtomicBool>>) -> Self {
         H2Body {
-            inner_fut: None,
-            inner: Arc::new(rx),
+            inner: rx,
             send_continue_body,
             ended: false,
         }
@@ -273,48 +273,23 @@ impl Body for H2Body {
         if this.ended {
             return Poll::Ready(None);
         }
-        loop {
-            if let Some(inner_fut) = &mut this.inner_fut {
-                match Pin::new(inner_fut).poll(cx) {
-                    Poll::Ready(Ok(BodyMsg::Data(data))) => {
-                        this.inner_fut.take();
-                        return Poll::Ready(Some(Ok(Frame::data(data))));
-                    }
-                    Poll::Ready(Ok(BodyMsg::Trailers(trailers))) => {
-                        this.inner_fut.take();
-                        return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
-                    }
-                    Poll::Ready(Ok(BodyMsg::EndStream)) => {
-                        this.ended = true;
-                        this.inner_fut.take();
-                        return Poll::Ready(None);
-                    }
-                    Poll::Ready(Err(_)) => {
-                        // The connection dropped the stream (reset, closed,
-                        // connection gone).
-                        this.ended = true;
-                        this.inner_fut.take();
-                        return Poll::Ready(None);
-                    }
-                    Poll::Pending => {
-                        if let Some(scb) = this.send_continue_body.as_ref() {
-                            scb.store(true, Ordering::Relaxed);
-                        }
-                        return Poll::Pending;
-                    }
-                }
+        match this.inner.poll_recv(cx) {
+            Poll::Ready(Some(BodyMsg::Data(data))) => Poll::Ready(Some(Ok(Frame::data(data)))),
+            Poll::Ready(Some(BodyMsg::Trailers(trailers))) => {
+                Poll::Ready(Some(Ok(Frame::trailers(trailers))))
             }
-
-            let fut = this.inner.recv();
-            // SAFETY: the future borrows the receiver inside the `Arc`, which keeps
-            // its address when the body moves and is dropped after `inner_fut`.
-            let fut = unsafe {
-                std::mem::transmute::<
-                    kanal::ReceiveFuture<'_, BodyMsg>,
-                    kanal::ReceiveFuture<'static, BodyMsg>,
-                >(fut)
-            };
-            this.inner_fut = Some(Box::pin(fut));
+            // `None`: the connection dropped the stream (reset, closed,
+            // connection gone).
+            Poll::Ready(Some(BodyMsg::EndStream) | None) => {
+                this.ended = true;
+                Poll::Ready(None)
+            }
+            Poll::Pending => {
+                if let Some(scb) = this.send_continue_body.as_ref() {
+                    scb.store(true, Ordering::Relaxed);
+                }
+                Poll::Pending
+            }
         }
     }
 }
@@ -526,6 +501,7 @@ pub(crate) fn parse_trailers(headers: &[Header]) -> Result<HeaderMap, MalformedR
 
 pub(crate) use service::StreamDriver;
 
+mod body_queue;
 mod service;
 
 #[cfg(test)]

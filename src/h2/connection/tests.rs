@@ -96,7 +96,7 @@ fn decode_frames(wire: &[u8]) -> Vec<Frame> {
 }
 
 #[inline]
-fn client_script(writer: impl FnOnce(&mut FrameWriter, &mut Vec<u8>)) -> Vec<u8> {
+pub(super) fn client_script(writer: impl FnOnce(&mut FrameWriter, &mut Vec<u8>)) -> Vec<u8> {
     let mut script = Vec::new();
     FrameWriter::new(DEFAULT_MAX_FRAME_SIZE).write_settings(&mut script, &[]);
     writer(&mut FrameWriter::new(DEFAULT_MAX_FRAME_SIZE), &mut script);
@@ -1119,74 +1119,4 @@ fn a_body_that_ends_with_its_channel_full_is_sent() {
             "a body of {count} frames: {decoded:?}"
         );
     }
-}
-
-#[test]
-fn received_data_passes_through_its_owner_until_the_handler_lets_go() {
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-
-    struct Counted(Bytes, Arc<AtomicUsize>);
-    impl AsRef<[u8]> for Counted {
-        fn as_ref(&self) -> &[u8] {
-            &self.0
-        }
-    }
-    impl Drop for Counted {
-        fn drop(&mut self) {
-            self.1.fetch_sub(self.0.len(), Relaxed);
-        }
-    }
-
-    let block = post_block();
-    let script = client_script(|writer, out| {
-        writer.write_headers(out, 1, false, true, None, &block);
-        writer.write_data(out, 1, false, b"some of ");
-        writer.write_data(out, 1, true, b"the body");
-    });
-    let script: Vec<u8> = [CLIENT_PREFACE, &script].concat();
-    let held = Arc::new(AtomicUsize::new(0));
-    let seen = Arc::new(AtomicUsize::new(0));
-    let (counted, in_handler, most) = (Arc::clone(&held), Arc::clone(&held), Arc::clone(&seen));
-    zincio::RuntimeBuilder::new()
-        .enable_timer(true)
-        .build()
-        .unwrap()
-        .block_on(async move {
-            let (mut client, server_end) = tokio::io::duplex(1 << 16);
-            let server = zincio::spawn(async move {
-                let _ = Connection::new(server_end, Some(Duration::from_secs(5)), None)
-                    .with_received_data(Arc::new(move |data| {
-                        counted.fetch_add(data.len(), Relaxed);
-                        Bytes::from_owner(Counted(data, Arc::clone(&counted)))
-                    }))
-                    .handle(
-                        Arc::new(move |request: Request<Incoming>| {
-                            let (held, most) = (Arc::clone(&in_handler), Arc::clone(&most));
-                            async move {
-                                zincio::time::sleep(Duration::from_millis(50)).await;
-                                most.store(held.load(Relaxed), Relaxed);
-                                let body = http_body_util::BodyExt::collect(request.into_body())
-                                    .await
-                                    .map_err(std::io::Error::other)?;
-                                assert_eq!(body.to_bytes(), "some of the body");
-                                Ok::<_, std::io::Error>(Response::new(
-                                    http_body_util::Empty::<Bytes>::new(),
-                                ))
-                            }
-                        }),
-                        ConnectionOptions::default(),
-                    )
-                    .await;
-            });
-            tokio::io::AsyncWriteExt::write_all(&mut client, &script)
-                .await
-                .expect("write script");
-            zincio::time::sleep(Duration::from_millis(200)).await;
-            drop(client);
-            zincio::time::timeout(Duration::from_secs(2), server)
-                .await
-                .expect("server did not finish");
-        });
-    assert_eq!(seen.load(Relaxed), 16);
-    assert_eq!(held.load(Relaxed), 0);
 }

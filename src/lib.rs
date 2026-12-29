@@ -92,10 +92,6 @@ use std::sync::Arc;
 /// need to depend on protocol-specific error types.
 pub(crate) type StreamErrorCallback = Arc<dyn Fn(std::io::Error) + Send + Sync + 'static>;
 
-/// What the payload of each HTTP/2 DATA frame passes through as it is received.
-#[cfg(feature = "h2")]
-pub(crate) type ReceivedData = Arc<dyn Fn(bytes::Bytes) -> bytes::Bytes + Send + Sync + 'static>;
-
 /// Builds a stream-error [`std::io::Error`] with a human-readable message.
 #[inline]
 pub(crate) fn stream_error_io_error(message: impl Into<String>) -> std::io::Error {
