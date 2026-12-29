@@ -314,6 +314,7 @@ impl crate::h2::ReceivePolicy for Counting {
         crate::h2::ReceiveWindows {
             connection: 100_000,
             stream: if now.waiting > 40_000 { 20_000 } else { 65_535 },
+            stream_read: 60_000,
         }
     }
 
@@ -342,8 +343,14 @@ fn a_policy_holds_back_the_streams_that_are_not_read() {
             let id = peer.open("/read", None).await;
             assert_eq!(peer.streams[&id], 20_000);
             peer.send(id, 10, 10_000, 200).await;
+            // Read, so it has more than the other gets.
+            while peer.streams[&id] < 40_000 {
+                peer.read().await;
+            }
+            assert!(peer.streams[&id] <= 60_000);
             peer.push(id, 0, 0, true).await;
         }
+        assert_eq!(peer.streams[&unread], 20_000 - 50_000);
         while waiting.load(std::sync::atomic::Ordering::Relaxed) != 50_000 {
             zincio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -387,4 +394,43 @@ fn a_write_that_waits_for_the_peer_does_not_stop_reading() {
             peer.read().await;
         }
     });
+}
+
+/// Gives small windows once 6,000 bytes are taken.
+struct Shrinking(usize);
+
+impl crate::h2::ReceivePolicy for Shrinking {
+    fn windows(&mut self, now: crate::h2::ReceiveState) -> crate::h2::ReceiveWindows {
+        self.0 += now.taken;
+        crate::h2::ReceiveWindows {
+            connection: 1 << 20,
+            stream: if self.0 >= 6_000 { 5_000 } else { 65_535 },
+            stream_read: 0,
+        }
+    }
+
+    fn guard(&self) -> Arc<dyn std::any::Any + Send + Sync> {
+        Arc::new(())
+    }
+}
+
+/// What was taken before the windows shrank was too little to say then.
+#[test]
+fn a_smaller_window_does_not_leave_credit_behind() {
+    with_policy(
+        WINDOW,
+        Some(Box::new(Shrinking(0))),
+        |mut peer| async move {
+            let id = peer.open("/read", None).await;
+            peer.send(id, 1, 6_000, 0).await;
+            zincio::time::sleep(Duration::from_millis(20)).await;
+            peer.open("/unread", None).await;
+            while peer.initial != 5_000 {
+                peer.read().await;
+            }
+            while peer.streams[&id] < 4_000 {
+                peer.read().await;
+            }
+        },
+    );
 }

@@ -444,11 +444,24 @@ where
         };
         entry.recv_released += bytes;
         if entry.recv_released >= step && !entry.remote_ended {
-            let bytes = std::mem::take(&mut entry.recv_released);
-            entry.recv_window += bytes as i64;
+            let mut bytes = std::mem::take(&mut entry.recv_released) as i64;
+            let room = self.stream_window_read - entry.recv_window - bytes;
+            bytes += room.clamp(0, bytes);
+            entry.recv_window += bytes;
             self.writer
                 .write_window_update(&mut self.out, stream_id, bytes as u32);
         }
+    }
+
+    /// With smaller windows, what was too little to say can be all a peer waits for.
+    fn return_all_stream_credit(&mut self) {
+        let mut ids = std::mem::take(&mut self.drain_ids);
+        ids.clear();
+        ids.extend(self.streams.keys());
+        for &stream_id in &ids {
+            self.return_stream_credit(stream_id, 0);
+        }
+        self.drain_ids = ids;
     }
 
     /// Gives the connection the windows its policy wants for it now.
@@ -466,6 +479,7 @@ where
             taken: std::mem::take(&mut self.recv_released),
             settled,
         });
+        self.stream_window_read = i64::from(windows.stream_read);
         let connection = u32::try_from(windows.connection.min(i32::MAX as usize)).unwrap_or(0);
         let step = Self::credit_step(connection);
         let more = i64::from(connection) - self.recv_window;
@@ -480,8 +494,12 @@ where
                 value: windows.stream,
             };
             self.writer.write_settings(&mut self.out, &[setting]);
+            let smaller = windows.stream < self.stream_window;
             self.stream_window = windows.stream;
             self.settings_sent.push_back(windows.stream);
+            if smaller {
+                self.return_all_stream_credit();
+            }
             // A larger window may be used before the ACK, a smaller one counts from it.
             if i64::from(windows.stream) > self.recv_stream_window {
                 self.expect_stream_window(windows.stream);

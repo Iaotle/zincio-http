@@ -24,6 +24,9 @@ pub struct ReceiveWindows {
     /// What of each stream may be on its way or wait. A smaller one holds for the
     /// streams that are open too.
     pub stream: u32,
+    /// What a stream may get to beyond that, twice as much with each round trip in which
+    /// its handler takes all that comes. One that is not read stays at `stream`.
+    pub stream_read: u32,
 }
 
 /// Decides the receive windows of an HTTP/2 connection.
