@@ -541,6 +541,8 @@ where
                             result?;
                             self.out.clear();
                             self.written = None;
+                            // A wake that came just now may have gone to the receive that ends here.
+                            self.outbound_waits = true;
                             continue;
                         }
                         Transfer::Read(n) => n,
