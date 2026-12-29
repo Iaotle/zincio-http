@@ -819,6 +819,10 @@ where
     /// deficit round-robin so large responses cannot starve small ones.
     #[inline]
     pub(crate) fn drain_pending_data(&mut self, stream_id: Option<u32>) {
+        if self.written.is_some() {
+            self.outbound_waits = true;
+            return;
+        }
         if let Some(id) = stream_id {
             self.pump_stream_data(id);
             return;
@@ -1201,10 +1205,45 @@ where
     #[inline]
     pub(crate) async fn flush(&mut self) -> std::io::Result<()> {
         if !self.out.is_empty() {
-            tokio::io::AsyncWriteExt::write_all(&mut self.io, &self.out).await?;
-            let _ = tokio::io::AsyncWriteExt::flush(&mut self.io).await;
+            let mut written = self.written.take().unwrap_or(0);
+            let (io, out) = (&mut self.io, &self.out);
+            std::future::poll_fn(|cx| super::poll_flush(io, out, &mut written, cx)).await?;
             self.out.clear();
         }
         Ok(())
+    }
+
+    /// Writes what the peer takes at once; the drive loop does the rest.
+    #[inline]
+    pub(crate) async fn start_flush(&mut self) -> std::io::Result<()> {
+        if self.out.is_empty() || self.written.is_some() {
+            return Ok(());
+        }
+        let mut written = 0;
+        let (io, out) = (&mut self.io, &self.out);
+        let done = std::future::poll_fn(|cx| {
+            Poll::Ready(match super::poll_flush(io, out, &mut written, cx) {
+                Poll::Ready(result) => result.map(|()| true),
+                Poll::Pending => Ok(false),
+            })
+        })
+        .await?;
+        if done {
+            self.out.clear();
+        } else {
+            self.written = Some(written);
+            self.read_until = self.out.len() + super::MAX_ANSWERS_WAITING;
+        }
+        Ok(())
+    }
+
+    /// Takes what the streams have to send, or has it wait until `out` is written.
+    #[inline]
+    pub(crate) fn queue_outbound(&mut self) {
+        if self.written.is_some() {
+            self.outbound_waits = true;
+        } else {
+            self.drain_outbound();
+        }
     }
 }
