@@ -445,8 +445,18 @@ where
         entry.recv_released += bytes;
         if entry.recv_released >= step && !entry.remote_ended {
             let mut bytes = std::mem::take(&mut entry.recv_released) as i64;
-            let room = self.stream_window_read - entry.recv_window - bytes;
-            bytes += room.clamp(0, bytes);
+            let spare = self.beyond_most - self.beyond;
+            let more = if spare >= 0 {
+                spare.min(3 * bytes)
+            } else {
+                -bytes.min(entry.beyond).min(-spare)
+            };
+            entry.beyond += more;
+            self.beyond += more;
+            bytes += more;
+            if bytes == 0 {
+                return;
+            }
             entry.recv_window += bytes;
             self.writer
                 .write_window_update(&mut self.out, stream_id, bytes as u32);
@@ -473,13 +483,20 @@ where
             return;
         };
         let settled = self.settings_sent.is_empty();
+        if self.beyond > 0 {
+            let open = self.streams.values().filter(|entry| !entry.remote_ended);
+            self.beyond = open
+                .map(|entry| entry.beyond.min(entry.recv_window.max(0)))
+                .sum();
+        }
         let windows = policy.windows(crate::h2::ReceiveState {
             waiting: self.waiting,
             open: usize::try_from(self.recv_window).unwrap_or(0),
             taken: std::mem::take(&mut self.recv_released),
+            beyond: self.beyond as usize,
             settled,
         });
-        self.stream_window_read = i64::from(windows.stream_read);
+        self.beyond_most = windows.beyond.min(i32::MAX as usize) as i64;
         let connection = u32::try_from(windows.connection.min(i32::MAX as usize)).unwrap_or(0);
         let step = Self::credit_step(connection);
         let more = i64::from(connection) - self.recv_window;

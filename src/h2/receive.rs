@@ -11,6 +11,8 @@ pub struct ReceiveState {
     pub open: usize,
     /// Bytes dropped since the last call.
     pub taken: usize,
+    /// What the client may still send of what streams got beyond their common window.
+    pub beyond: usize,
     /// The client goes by the stream window it was last given.
     pub settled: bool,
 }
@@ -24,9 +26,10 @@ pub struct ReceiveWindows {
     /// What of each stream may be on its way or wait. A smaller one holds for the
     /// streams that are open too.
     pub stream: u32,
-    /// What a stream may get to beyond that, twice as much with each round trip in which
-    /// its handler takes all that comes. One that is not read stays at `stream`.
-    pub stream_read: u32,
+    /// What the streams may have beyond that, all together. One gets three times what its
+    /// handler took, so one that is not read stays at `stream`. With less than they have,
+    /// they give it back as they go on.
+    pub beyond: usize,
 }
 
 /// Decides the receive windows of an HTTP/2 connection.

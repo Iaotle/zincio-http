@@ -106,6 +106,8 @@ pub(crate) struct StreamEntry {
     pub(crate) send_window: i64,
     /// DATA the peer may still send on this stream.
     pub(crate) recv_window: i64,
+    /// How much of that is its own, beyond the window all streams have.
+    pub(crate) beyond: i64,
     /// DATA the handler has let go of, not in a WINDOW_UPDATE yet.
     pub(crate) recv_released: usize,
     /// DATA chunks queued because the peer's flow-control window ran
@@ -150,6 +152,7 @@ impl StreamEntry {
             task_done: false,
             send_window: 65535,
             recv_window: 65535,
+            beyond: 0,
             recv_released: 0,
             pending_data: VecDeque::new(),
             deficit: 0,

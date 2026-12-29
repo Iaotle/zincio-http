@@ -214,8 +214,10 @@ pub struct Connection<Io> {
     receive_changed: bool,
     /// The stream window last given to the peer.
     stream_window: u32,
-    /// What the window of a stream that is read may grow to.
-    stream_window_read: i64,
+    /// What the streams have been given beyond their common window.
+    beyond: i64,
+    /// What they may have been given.
+    beyond_most: i64,
     /// The stream windows it has not acknowledged yet, oldest first.
     settings_sent: VecDeque<u32>,
     /// Scratch buffer reused by [`Connection::return_credit`].
@@ -316,7 +318,8 @@ where
             waiting: 0,
             receive_changed: false,
             stream_window: DEFAULT_CONNECTION_WINDOW_SIZE,
-            stream_window_read: 0,
+            beyond: 0,
+            beyond_most: 0,
             settings_sent: VecDeque::new(),
             behind: false,
             closed_streams: FxHashSet::default(),

@@ -314,7 +314,7 @@ impl crate::h2::ReceivePolicy for Counting {
         crate::h2::ReceiveWindows {
             connection: 100_000,
             stream: if now.waiting > 40_000 { 20_000 } else { 65_535 },
-            stream_read: 60_000,
+            beyond: 40_000,
         }
     }
 
@@ -347,7 +347,8 @@ fn a_policy_holds_back_the_streams_that_are_not_read() {
             while peer.streams[&id] < 40_000 {
                 peer.read().await;
             }
-            assert!(peer.streams[&id] <= 60_000);
+            // Its own part is counted as it is used, so for a moment it can have that twice.
+            assert!(peer.streams[&id] <= 100_000);
             peer.push(id, 0, 0, true).await;
         }
         assert_eq!(peer.streams[&unread], 20_000 - 50_000);
@@ -405,7 +406,7 @@ impl crate::h2::ReceivePolicy for Shrinking {
         crate::h2::ReceiveWindows {
             connection: 1 << 20,
             stream: if self.0 >= 6_000 { 5_000 } else { 65_535 },
-            stream_read: 0,
+            beyond: 0,
         }
     }
 
