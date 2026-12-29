@@ -7,10 +7,7 @@ use http_body_util::BodyExt;
 use tokio::io::AsyncWriteExt;
 
 use crate::{
-    h1::{
-        get_date_header_value, write_chunk_size, Http1Write, ZerocopyResponse, ZerocopySend,
-        WRITE_BUF_BATCH_THRESHOLD,
-    },
+    h1::{write_chunk_size, Http1Write, ZerocopyResponse, ZerocopySend, WRITE_BUF_BATCH_THRESHOLD},
     Http1Options,
 };
 
@@ -36,7 +33,7 @@ where
         if options.send_date_header {
             let headers = response.headers_mut();
             if !headers.contains_key(header::DATE) {
-                headers.insert(header::DATE, get_date_header_value());
+                headers.insert(header::DATE, self.get_date_header_value());
             }
         }
 
@@ -44,11 +41,7 @@ where
         if let Some(suggested_content_length) = response.body().size_hint().exact() {
             let headers = response.headers_mut();
             if !headers.contains_key(header::CONTENT_LENGTH) {
-                let value = match suggested_content_length {
-                    0 => HeaderValue::from_static("0"),
-                    length => length.into(),
-                };
-                headers.insert(header::CONTENT_LENGTH, value);
+                headers.insert(header::CONTENT_LENGTH, suggested_content_length.into());
             }
         }
 

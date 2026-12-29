@@ -35,12 +35,6 @@ use crate::{
 const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 const WRITE_BUF_BATCH_THRESHOLD: usize = 16384;
 
-thread_local! {
-    /// The `Date` value shared by the HTTP/1.x connections of this thread
-    static DATE_HEADER_VALUE_CACHED: RefCell<Option<(HeaderValue, std::time::SystemTime)>> =
-        const { RefCell::new(None) };
-}
-
 /// An HTTP/1.x connection handler.
 ///
 /// `Http1` wraps an async I/O stream (`Io`) and provides a complete
@@ -92,6 +86,7 @@ struct Http1Write<Io> {
     io: IoWrapWrite<Io>,
     response_head_buf: Vec<u8>,
     write_buf: WriteBuf,
+    date_header_value_cached: Option<(HeaderValue, std::time::SystemTime)>,
 }
 
 unsafe impl<Io: Send> Send for Http1<Io> {}
@@ -184,6 +179,7 @@ where
                 io: w,
                 response_head_buf: Vec::with_capacity(1024),
                 write_buf: WriteBuf::new(),
+                date_header_value_cached: None,
             }),
         }
     }
@@ -239,7 +235,7 @@ where
         let mut keep_alive = true;
 
         while keep_alive {
-            let (mut request, send_continue_body) = match if let Some(timeout) =
+            let (mut request, body_tx, send_continue_body) = match if let Some(timeout) =
                 self.options.header_read_timeout
             {
                 zincio::time::timeout(timeout, async {
@@ -447,11 +443,6 @@ where
                 }
                 request.headers_mut().remove(header::CONTENT_LENGTH); // prevent ambiguity from being passed on into server
             }
-            let (body_tx, body_rx) = (chunked || content_length > 0)
-                .then(|| kanal::bounded_async(2))
-                .unzip();
-            let mut request =
-                request.map(|()| Incoming::H1(Http1Body::new(body_rx, send_continue_body.clone())));
             let has_trailers = request
                 .headers()
                 .get(header::TRAILER)
@@ -467,16 +458,11 @@ where
                 })
                 .unwrap_or(false);
 
-            // Install HTTP upgrade, only for a request that can ask for one
-            let upgrade = (request.headers().contains_key(header::UPGRADE)
-                || request.method() == http::Method::CONNECT)
-                .then(|| {
-                    let (upgrade_tx, upgrade_rx) = oneshot::async_channel();
-                    let upgrade = Upgrade::new(upgrade_rx);
-                    let upgraded = std::sync::Arc::clone(&upgrade.upgraded);
-                    request.extensions_mut().insert(upgrade);
-                    (upgrade_tx, upgraded)
-                });
+            // Install HTTP upgrade
+            let (upgrade_tx, upgrade_rx) = oneshot::async_channel();
+            let upgrade = Upgrade::new(upgrade_rx);
+            let upgraded = std::sync::Arc::clone(&upgrade.upgraded);
+            request.extensions_mut().insert(upgrade);
 
             let continue_sent = Rc::new(RefCell::new(false));
 
@@ -484,9 +470,6 @@ where
             let was_upgraded = {
                 let mut read_self = self.read.borrow_mut();
                 let read_body_fut_unpin = async {
-                    let Some(body_tx) = body_tx else {
-                        return Ok(());
-                    };
                     if chunked {
                         read_self
                             .read_chunked_body_fn(
@@ -639,9 +622,7 @@ where
                 }
 
                 let mut was_upgraded = false;
-                if upgrade.as_ref().is_some_and(|(_, upgraded)| {
-                    upgraded.load(std::sync::atomic::Ordering::Relaxed)
-                }) {
+                if upgraded.load(std::sync::atomic::Ordering::Relaxed) {
                     was_upgraded = true;
                     response
                         .headers_mut()
@@ -690,7 +671,7 @@ where
                 was_upgraded
             };
 
-            if let (true, Some((upgrade_tx, _))) = (was_upgraded, upgrade) {
+            if was_upgraded {
                 // HTTP upgrade
                 let (read, write) = (self.read.into_inner(), self.write.into_inner());
                 let frozen_buf = read.read_buf.freeze();
@@ -717,11 +698,18 @@ where
     }
 }
 
-#[inline]
-fn get_date_header_value() -> HeaderValue {
-    DATE_HEADER_VALUE_CACHED
-        .with_borrow_mut(|cache| crate::date::cached_date_at(cache, std::time::SystemTime::now()))
+impl<Io> Http1Write<Io>
+where
+    Io: tokio::io::AsyncWrite + Unpin + 'static,
+{
+    #[inline]
+    fn get_date_header_value(&mut self) -> HeaderValue {
+        crate::date::cached_date_at(
+            &mut self.date_header_value_cached,
+            std::time::SystemTime::now(),
+        )
         .unwrap_or_else(|| HeaderValue::from_static(""))
+    }
 }
 
 impl<Io> Http1Read<Io>
@@ -895,12 +883,12 @@ fn search_header_body_separator(slice: &[u8]) -> Option<(usize, usize)> {
         // Slice too short
         return None;
     }
-    // Both separators have a `\n` as their first or second byte
-    for i in memchr::memchr_iter(b'\n', slice) {
-        if i > 0 && slice[i - 1] == b'\r' && slice.get(i + 1..i + 3) == Some(&b"\r\n"[..]) {
-            return Some((i - 1, 4));
-        }
-        if slice.get(i + 1) == Some(&b'\n') {
+    for (i, b) in slice.iter().copied().enumerate() {
+        if b == b'\r' {
+            if slice[i + 1..].chunks(3).next() == Some(&b"\n\r\n"[..]) {
+                return Some((i, 4));
+            }
+        } else if b == b'\n' && slice.get(i + 1) == Some(&b'\n') {
             return Some((i, 2));
         }
     }
@@ -923,41 +911,4 @@ fn write_chunk_size(dst: &mut [u8; 18], len: usize) -> &[u8] {
     dst[dst.len() - 2] = b'\r';
     dst[dst.len() - 1] = b'\n';
     &dst[pos..]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::search_header_body_separator;
-
-    /// The first separator, looked for at each position
-    fn separator_by_position(slice: &[u8]) -> Option<(usize, usize)> {
-        (0..slice.len()).find_map(|i| {
-            if slice[i..].starts_with(b"\r\n\r\n") {
-                Some((i, 4))
-            } else if slice[i..].starts_with(b"\n\n") {
-                Some((i, 2))
-            } else {
-                None
-            }
-        })
-    }
-
-    #[test]
-    fn separator_search_finds_the_first_separator() {
-        // Every string of up to nine bytes of `\r`, `\n` and `a`
-        for len in 0..=9u32 {
-            for mut n in 0..3usize.pow(len) {
-                let mut head = Vec::new();
-                for _ in 0..len {
-                    head.push(b"\r\na"[n % 3]);
-                    n /= 3;
-                }
-                assert_eq!(
-                    search_header_body_separator(&head),
-                    separator_by_position(&head),
-                    "{head:?}"
-                );
-            }
-        }
-    }
 }

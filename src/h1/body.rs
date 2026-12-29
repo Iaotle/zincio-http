@@ -2,6 +2,7 @@ use std::{
     future::Future,
     mem::MaybeUninit,
     pin::Pin,
+    str::FromStr,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -15,7 +16,7 @@ use http_body::Body;
 use kanal::AsyncReceiver;
 use memchr::memmem;
 
-use crate::{h1::Http1Read, Http1Options};
+use crate::{h1::Http1Read, Http1Options, Incoming};
 
 /// Coordinates `100 Continue` between the request-body consumer and the
 /// socket reader.
@@ -371,8 +372,15 @@ where
         &mut self,
         options: &Http1Options,
         cached_headers: &std::cell::RefCell<Option<HeaderMap>>,
-    ) -> Result<Option<(Request<()>, Option<Arc<ContinueSignal>>)>, std::io::Error> {
-        let (request, send_continue_body) = {
+    ) -> Result<
+        Option<(
+            Request<Incoming>,
+            kanal::AsyncSender<Result<http_body::Frame<bytes::Bytes>, std::io::Error>>,
+            Option<Arc<ContinueSignal>>,
+        )>,
+        std::io::Error,
+    > {
+        let (request, body_tx, send_continue_body) = {
             let Some((head, headers)) = self.get_head(options).await? else {
                 return Ok(None);
             };
@@ -402,6 +410,8 @@ where
                 ));
             }
 
+            let (body_tx, body_rx) = kanal::bounded_async(2);
+
             let is_100_continue = options.send_continue_response
                 && req.headers.iter().any(|h| {
                     h.name.eq_ignore_ascii_case("expect")
@@ -409,7 +419,12 @@ where
                 });
             let send_continue_body = is_100_continue.then(|| Arc::new(ContinueSignal::default()));
 
-            let mut request = Request::new(());
+            let request_body = Http1Body {
+                inner_fut: None,
+                inner: Arc::new(body_rx),
+                send_continue_body: send_continue_body.clone(),
+            };
+            let mut request = Request::new(Incoming::H1(request_body));
             match req.version {
                 Some(0) => *request.version_mut() = http::Version::HTTP_10,
                 Some(1) => *request.version_mut() = http::Version::HTTP_11,
@@ -420,10 +435,8 @@ where
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
             }
             if let Some(path) = req.path {
-                let path_start = path.as_ptr() as usize - head.as_ptr() as usize;
                 *request.uri_mut() =
-                    Uri::from_maybe_shared(head.slice(path_start..(path_start + path.len())))
-                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                    Uri::from_str(path).map_err(|e| std::io::Error::other(e.to_string()))?;
             }
             let mut header_map = cached_headers.borrow_mut().take().unwrap_or_default();
             header_map.clear();
@@ -450,9 +463,9 @@ where
             }
             *request.headers_mut() = header_map;
 
-            (request, send_continue_body)
+            (request, body_tx, send_continue_body)
         };
-        Ok(Some((request, send_continue_body)))
+        Ok(Some((request, body_tx, send_continue_body)))
     }
 }
 
@@ -469,23 +482,9 @@ pub(crate) struct Http1Body {
             >,
         >,
     >,
-    // In an `Arc`, so the borrow holds when the body moves; `None` without a body.
-    inner: Option<Arc<AsyncReceiver<Result<http_body::Frame<bytes::Bytes>, std::io::Error>>>>,
+    // In an `Arc`, so the borrow holds when the body moves.
+    inner: Arc<AsyncReceiver<Result<http_body::Frame<bytes::Bytes>, std::io::Error>>>,
     send_continue_body: Option<Arc<ContinueSignal>>,
-}
-
-impl Http1Body {
-    #[inline]
-    pub(crate) fn new(
-        receiver: Option<AsyncReceiver<Result<http_body::Frame<bytes::Bytes>, std::io::Error>>>,
-        send_continue_body: Option<Arc<ContinueSignal>>,
-    ) -> Self {
-        Self {
-            inner_fut: None,
-            inner: receiver.map(Arc::new),
-            send_continue_body,
-        }
-    }
 }
 
 impl Body for Http1Body {
@@ -522,10 +521,7 @@ impl Body for Http1Body {
                 }
             }
 
-            let Some(inner) = &this.inner else {
-                return Poll::Ready(None);
-            };
-            let fut = inner.recv();
+            let fut = this.inner.recv();
             // SAFETY: the future borrows the receiver inside the `Arc`, which keeps
             // its address when the body moves and is dropped after `inner_fut`.
             let fut = unsafe {
@@ -553,7 +549,11 @@ mod tests {
     fn a_pending_wait_survives_moving_the_body() {
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let (tx, rx) = kanal::bounded_async(2);
-        let mut body = Box::new(Http1Body::new(Some(rx), None));
+        let mut body = Box::new(Http1Body {
+            inner_fut: None,
+            inner: Arc::new(rx),
+            send_continue_body: None,
+        });
         assert!(Pin::new(&mut *body).poll_frame(&mut cx).is_pending());
 
         let moved = *body;
