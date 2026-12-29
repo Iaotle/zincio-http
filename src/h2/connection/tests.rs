@@ -96,7 +96,7 @@ fn decode_frames(wire: &[u8]) -> Vec<Frame> {
 }
 
 #[inline]
-fn client_script(writer: impl FnOnce(&mut FrameWriter, &mut Vec<u8>)) -> Vec<u8> {
+pub(super) fn client_script(writer: impl FnOnce(&mut FrameWriter, &mut Vec<u8>)) -> Vec<u8> {
     let mut script = Vec::new();
     FrameWriter::new(DEFAULT_MAX_FRAME_SIZE).write_settings(&mut script, &[]);
     writer(&mut FrameWriter::new(DEFAULT_MAX_FRAME_SIZE), &mut script);

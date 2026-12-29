@@ -27,6 +27,7 @@ fn round_trip(frame: &Frame) {
             stream_id,
             end_stream,
             data,
+            ..
         } => writer.write_data(&mut out, *stream_id, *end_stream, data),
         Frame::Headers {
             stream_id,

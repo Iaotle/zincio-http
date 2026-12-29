@@ -59,6 +59,8 @@ pub enum Frame {
         stream_id: u32,
         end_stream: bool,
         data: Bytes,
+        /// What the frame takes of the windows: the data and its padding.
+        flow_len: usize,
     },
     Headers {
         stream_id: u32,
@@ -245,6 +247,7 @@ fn parse_frame(
                 stream_id,
                 end_stream,
                 data: payload_slice(&payload, body, pad_len),
+                flow_len: payload.len(),
             }
         }
         HEADERS_TYPE => {

@@ -277,28 +277,6 @@ fn extended_connect_needs_every_pseudo_header_and_a_token() {
 }
 
 #[test]
-fn h2_body_survives_a_move_while_pending() {
-    let mut cx = Context::from_waker(std::task::Waker::noop());
-    let (tx, rx) = kanal::bounded_async(1);
-    let mut body = Box::new(H2Body::new(rx, None));
-    assert!(Pin::new(&mut *body).poll_frame(&mut cx).is_pending());
-
-    let moved = *body;
-    let mut body = Box::new(moved);
-    tx.try_send(BodyMsg::Data(Bytes::from_static(b"data")))
-        .unwrap();
-    assert!(Pin::new(&mut *body).poll_frame(&mut cx).is_ready());
-
-    // Park another wait, then move the body and drop it with the wait parked.
-    assert!(Pin::new(&mut *body).poll_frame(&mut cx).is_pending());
-    let moved = {
-        let old = body;
-        *old
-    };
-    drop(Box::new(moved));
-}
-
-#[test]
 fn stream_driver_drops_a_pending_send_before_its_sender() {
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let (_reset_tx, reset_rx) = kanal::bounded_async(1);

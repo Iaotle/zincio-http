@@ -4,6 +4,11 @@ use smallvec::SmallVec;
 /// How fast the budget for streams reset before acceptance refills.
 const PENDING_ACCEPT_RESETS_PER_SECOND: f64 = 50.0;
 
+/// Credit is given back in steps of an eighth of a window, and of this at most.
+const CREDIT_STEP: usize = 128 << 10;
+/// More DATA than this waiting for a handler: it gets a turn before the next read.
+const BEHIND: usize = 64 << 10;
+
 impl<Io> Connection<Io>
 where
     Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -145,11 +150,13 @@ where
 
         let mut entry = StreamEntry::new(reset_tx, msg_rx, timeout_cancel);
         entry.send_window = self.peer.initial_window_size as i64;
+        entry.recv_window = self.recv_stream_window;
         entry.msg_tx = Some(msg_tx);
         entry.reset_rx = Some(reset_rx);
         // A request that ended with HEADERS has no body channel.
         if !end_stream {
-            let (body_tx, body_rx) = kanal::bounded_async(8);
+            let released = self.released.as_ref().expect("released credit");
+            let (body_tx, body_rx) = body_queue(stream_id, Arc::clone(released));
             entry.body_tx = Some(body_tx);
             entry.body_rx = Some(body_rx);
         }
@@ -181,7 +188,7 @@ where
     /// The field block is complete: decode it and, depending on the
     /// stream's phase, build and dispatch the request or the trailers.
     #[inline]
-    pub(crate) async fn finalize_field_block<F, Fut, ResB, ResBE, ResE>(
+    pub(crate) fn finalize_field_block<F, Fut, ResB, ResBE, ResE>(
         &mut self,
         stream_id: u32,
         request_fn: &Arc<F>,
@@ -235,13 +242,13 @@ where
                 self.stream_error(stream_id, Reason::ProtocolError);
                 return;
             }
-            if !entry.send_body(BodyMsg::Trailers(trailers)).await {
+            if entry.send_body(BodyMsg::Trailers(trailers)).is_none() {
                 self.mark_closed(stream_id);
                 self.streams.remove(&stream_id);
                 return;
             }
             if end_stream {
-                self.end_request_body(stream_id).await;
+                self.end_request_body(stream_id);
             }
             return;
         }
@@ -256,7 +263,7 @@ where
         if end_stream {
             // Close the body now; a DATA frame ending the stream is handled
             // by `handle_data_frame`.
-            self.end_request_body(stream_id).await;
+            self.end_request_body(stream_id);
         }
         self.spawn_request(stream_id, end_stream, parsed, request_fn);
     }
@@ -390,25 +397,94 @@ where
         }
     }
 
-    /// A DATA frame: forward to the task and restore flow-control
-    /// windows (RFC 9113 Sections 6.1 and 6.9.2).
+    /// How much credit is worth a WINDOW_UPDATE for a window of this size.
     #[inline]
-    pub(crate) async fn handle_data_frame(
+    fn credit_step(window: u32) -> usize {
+        (window as usize / 8).clamp(1, CREDIT_STEP)
+    }
+
+    #[inline]
+    pub(crate) fn connection_step(&self) -> usize {
+        Self::credit_step(
+            self.opts
+                .initial_connection_window_size
+                .max(DEFAULT_CONNECTION_WINDOW_SIZE),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn stream_step(&self) -> usize {
+        Self::credit_step(self.opts.initial_stream_window_size)
+    }
+
+    /// Lets the peer send again what handlers have let go of (RFC 9113 Section 6.9).
+    #[inline]
+    pub(crate) fn return_credit(&mut self) {
+        let mut streams = std::mem::take(&mut self.released_streams);
+        if let Some(released) = &self.released {
+            self.recv_released += released.take(&mut streams);
+        }
+        for (stream_id, bytes) in streams.drain(..) {
+            self.return_stream_credit(stream_id, bytes);
+        }
+        self.released_streams = streams;
+        if self.recv_released >= self.connection_step() {
+            let bytes = std::mem::take(&mut self.recv_released);
+            self.recv_window += bytes as i64;
+            self.writer
+                .write_window_update(&mut self.out, 0, bytes as u32);
+        }
+    }
+
+    #[inline]
+    fn return_stream_credit(&mut self, stream_id: u32, bytes: usize) {
+        let step = self.stream_step();
+        let Some(entry) = self.streams.get_mut(&stream_id) else {
+            return;
+        };
+        entry.recv_released += bytes;
+        if entry.recv_released >= step && !entry.remote_ended {
+            let bytes = std::mem::take(&mut entry.recv_released);
+            entry.recv_window += bytes as i64;
+            self.writer
+                .write_window_update(&mut self.out, stream_id, bytes as u32);
+        }
+    }
+
+    /// The peer goes by our SETTINGS from here on.
+    #[inline]
+    pub(crate) fn handle_settings_ack(&mut self) {
+        let window = i64::from(self.opts.initial_stream_window_size);
+        let delta = window - self.recv_stream_window;
+        if delta != 0 {
+            self.recv_stream_window = window;
+            for entry in self.streams.values_mut() {
+                entry.recv_window += delta;
+            }
+        }
+    }
+
+    /// A DATA frame: forward it to the handler, whose taking it restores the
+    /// flow-control windows (RFC 9113 Sections 6.1 and 6.9). `flow_len` counts
+    /// the padding too.
+    #[inline]
+    pub(crate) fn handle_data_frame(
         &mut self,
         stream_id: u32,
         end_stream: bool,
         data: Bytes,
+        flow_len: usize,
     ) {
-        if data.is_empty() && !end_stream {
+        if flow_len == 0 && !end_stream {
             return;
         }
-        // A zero-delta WINDOW_UPDATE is forbidden (HTTP/2 PROTOCOL_ERROR).
-        if !data.is_empty() {
-            self.writer
-                .write_window_update(&mut self.out, stream_id, data.len() as u32);
-            self.writer
-                .write_window_update(&mut self.out, 0, data.len() as u32);
+        if flow_len as i64 > self.recv_window {
+            self.goaway(Reason::FlowControlError, b"connection window overrun");
+            return;
         }
+        self.recv_window -= flow_len as i64;
+        // What the handler's queue takes gives its credit back from there.
+        let mut unused = flow_len;
         let state = match self.streams.get_mut(&stream_id) {
             None => {
                 if self.closed_streams.contains(&stream_id) {
@@ -420,20 +496,32 @@ where
             Some(entry) => {
                 if !entry.request_started || entry.remote_ended {
                     StreamDataState::Bad
+                } else if flow_len as i64 > entry.recv_window {
+                    StreamDataState::Overrun
                 } else {
+                    entry.recv_window -= flow_len as i64;
                     entry.data_sum += data.len() as u64;
                     if entry.content_length.is_some_and(|cl| entry.data_sum > cl) {
                         // Malformed at once (RFC 9113 Section 8.1.1), before the
                         // handler, which may stop reading at the declared length.
                         StreamDataState::TooLong
-                    } else if !entry.send_body(BodyMsg::Data(data)).await {
-                        StreamDataState::Gone
-                    } else {
+                    } else if data.is_empty() {
                         StreamDataState::Ok
+                    } else {
+                        let len = data.len();
+                        match entry.send_body(BodyMsg::Data(data)) {
+                            Some(waiting) => {
+                                unused -= len;
+                                self.behind |= waiting > BEHIND;
+                                StreamDataState::Ok
+                            }
+                            None => StreamDataState::Gone,
+                        }
                     }
                 }
             }
         };
+        self.recv_released += unused;
         match state {
             StreamDataState::Idle => {
                 // DATA on an idle stream: connection error
@@ -455,13 +543,16 @@ where
             }
             StreamDataState::Bad => self.stream_error(stream_id, Reason::StreamClosed),
             StreamDataState::TooLong => self.stream_error(stream_id, Reason::ProtocolError),
+            StreamDataState::Overrun => self.stream_error(stream_id, Reason::FlowControlError),
             StreamDataState::Gone => {
                 self.mark_closed(stream_id);
                 self.streams.remove(&stream_id);
             }
             StreamDataState::Ok => {
                 if end_stream {
-                    self.end_request_body(stream_id).await;
+                    self.end_request_body(stream_id);
+                } else {
+                    self.return_stream_credit(stream_id, unused);
                 }
             }
         }
@@ -470,7 +561,7 @@ where
     /// The request body ended: close the request side and enforce the
     /// declared `content-length` (RFC 9113 Section 8.1.2.6).
     #[inline]
-    pub(crate) async fn end_request_body(&mut self, stream_id: u32) {
+    pub(crate) fn end_request_body(&mut self, stream_id: u32) {
         let (mismatch, gone) = {
             let entry = match self.streams.get_mut(&stream_id) {
                 Some(entry) => entry,
@@ -487,7 +578,7 @@ where
                 // there is no body reader to signal EOF to.
                 (false, false)
             } else {
-                let ok = entry.send_body(BodyMsg::EndStream).await;
+                let ok = entry.send_body(BodyMsg::EndStream).is_some();
                 (false, !ok)
             }
         };

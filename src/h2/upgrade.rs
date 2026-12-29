@@ -6,7 +6,6 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
-use futures_util::StreamExt;
 use tokio::io::{AsyncWrite, ReadBuf};
 
 use crate::upgrade_bridge::UpgradedSendStreamBridge;
@@ -14,7 +13,7 @@ use crate::upgrade_bridge::UpgradedSendStreamBridge;
 /// Splits a request stream into read and write halves for an upgrade.
 #[inline]
 pub(super) fn pair(
-    inner_rx: kanal::AsyncReceiver<super::stream::BodyMsg>,
+    inner_rx: super::stream::BodyReceiver,
     inner_tx: kanal::AsyncSender<super::stream::StreamMsg>,
     reset_rx: kanal::AsyncReceiver<u32>,
     wake_tx: kanal::AsyncSender<()>,
@@ -24,8 +23,7 @@ pub(super) fn pair(
     (
         H2Upgraded {
             send_stream,
-            inner: Arc::new(inner_rx),
-            inner_fut: None,
+            inner: inner_rx,
             buf: Bytes::new(),
         },
         UpgradedSendStreamTask {
@@ -44,9 +42,7 @@ pub(super) fn pair(
 /// The read half of an upgraded stream.
 pub(super) struct H2Upgraded {
     send_stream: UpgradedSendStreamBridge,
-    inner_fut: Option<kanal::ReceiveStream<'static, super::stream::BodyMsg>>,
-    // In an `Arc`, so the borrow held by `inner_fut` holds when the half moves.
-    inner: Arc<kanal::AsyncReceiver<super::stream::BodyMsg>>,
+    inner: super::stream::BodyReceiver,
     buf: Bytes,
 }
 
@@ -61,44 +57,21 @@ impl tokio::io::AsyncRead for H2Upgraded {
         // drain whatever the stream still holds as raw bytes.
         if self.buf.is_empty() {
             self.buf = loop {
-                let fut = if let Some(fut) = &mut self.inner_fut {
-                    fut
-                } else {
-                    let stream = self.inner.stream();
-                    // SAFETY: the stream borrows the receiver inside the `Arc`, which
-                    // keeps its address when `self` moves and is dropped after `inner_fut`.
-                    let stream = unsafe {
-                        std::mem::transmute::<
-                            kanal::ReceiveStream<'_, super::stream::BodyMsg>,
-                            kanal::ReceiveStream<'static, super::stream::BodyMsg>,
-                        >(stream)
-                    };
-                    self.inner_fut = Some(stream);
-                    self.inner_fut.as_mut().expect("inner_fut is Some")
-                };
-                match fut.poll_next_unpin(cx) {
-                    Poll::Ready(None) | Poll::Ready(Some(super::stream::BodyMsg::EndStream)) => {
-                        self.inner_fut = None;
+                match self.inner.poll_recv(cx) {
+                    Poll::Ready(None | Some(super::stream::BodyMsg::EndStream)) => {
                         return Poll::Ready(Ok(()));
                     }
-                    Poll::Ready(Some(super::stream::BodyMsg::Data(buf)))
-                        if !buf.has_remaining() =>
-                    {
-                        self.inner_fut = None;
-                        continue;
-                    }
-                    Poll::Ready(Some(super::stream::BodyMsg::Data(mut buf))) => {
-                        self.inner_fut = None;
-                        break buf.copy_to_bytes(buf.remaining());
+                    Poll::Ready(Some(super::stream::BodyMsg::Data(buf))) => {
+                        if buf.has_remaining() {
+                            break buf;
+                        }
                     }
                     Poll::Ready(Some(super::stream::BodyMsg::Trailers(_))) => {
-                        self.inner_fut = None;
                         return Poll::Ready(Err(std::io::Error::new(
                             std::io::ErrorKind::BrokenPipe,
                             "client sent unexpected trailers",
                         )));
                     }
-
                     Poll::Pending => return Poll::Pending,
                 }
             };
@@ -291,7 +264,9 @@ mod tests {
     #[test]
     fn pending_waits_survive_moving_the_halves() {
         let mut cx = Context::from_waker(std::task::Waker::noop());
-        let (body_tx, body_rx) = kanal::bounded_async(8);
+        let (released_tx, _released_rx) = kanal::bounded_async(1);
+        let released = crate::h2::stream::Released::new(released_tx, 1, 1);
+        let (body_tx, body_rx) = crate::h2::stream::body_queue(1, released);
         let (msg_tx, msg_rx) = kanal::bounded_async(8);
         let (_reset_tx, reset_rx) = kanal::bounded_async(1);
         let (wake_tx, _wake_rx) = kanal::bounded_async(1);
@@ -307,9 +282,7 @@ mod tests {
 
         let (moved_upgraded, moved_task) = (*upgraded, *task);
         let (mut upgraded, mut task) = (Box::new(moved_upgraded), Box::new(moved_task));
-        body_tx
-            .try_send(BodyMsg::Data(Bytes::from_static(b"in")))
-            .unwrap();
+        body_tx.send(BodyMsg::Data(Bytes::from_static(b"in")));
         assert!(Pin::new(&mut *upgraded)
             .poll_read(&mut cx, &mut read_buf)
             .is_ready());
