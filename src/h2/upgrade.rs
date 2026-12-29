@@ -79,6 +79,10 @@ impl tokio::io::AsyncRead for H2Upgraded {
         let cnt = std::cmp::min(self.buf.len(), read_buf.remaining());
         read_buf.put_slice(&self.buf[..cnt]);
         self.buf.advance(cnt);
+        if self.buf.is_empty() {
+            // It would hold on to the client's credit until more comes.
+            self.buf = Bytes::new();
+        }
         Poll::Ready(Ok(()))
     }
 }
@@ -262,8 +266,8 @@ mod tests {
     fn pending_waits_survive_moving_the_halves() {
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let (released_tx, _released_rx) = kanal::bounded_async(1);
-        let released = crate::h2::stream::Released::new(released_tx, 1, 1, None);
-        let (body_tx, body_rx) = crate::h2::stream::body_queue(1, released);
+        let released = crate::h2::stream::Released::new(released_tx, 1, 1, Some(Arc::new(())));
+        let (body_tx, body_rx) = crate::h2::stream::body_queue(1, Arc::clone(&released));
         let (msg_tx, msg_rx) = kanal::bounded_async(8);
         let (_reset_tx, reset_rx) = kanal::bounded_async(1);
         let (wake_tx, _wake_rx) = kanal::bounded_async(1);
@@ -284,6 +288,7 @@ mod tests {
             .poll_read(&mut cx, &mut read_buf)
             .is_ready());
         assert_eq!(read_buf.filled(), b"in");
+        assert_eq!(released.take(&mut Vec::new()), 2);
         assert!(Pin::new(&mut *upgraded)
             .poll_write(&mut cx, b"out")
             .is_ready());
