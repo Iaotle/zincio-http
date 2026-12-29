@@ -204,6 +204,16 @@ pub struct Connection<Io> {
     recv_stream_window: i64,
     /// What handlers let go of since the drive loop last looked.
     released: Option<Arc<Released>>,
+    /// Decides the windows, when the options do not.
+    receive_policy: Option<Box<dyn crate::h2::ReceivePolicy>>,
+    /// Bytes that wait for handlers.
+    waiting: usize,
+    /// Something of that has changed since the policy was last asked.
+    receive_changed: bool,
+    /// The stream window last given to the peer.
+    stream_window: u32,
+    /// The stream windows it has not acknowledged yet, oldest first.
+    settings_sent: VecDeque<u32>,
     /// Scratch buffer reused by [`Connection::return_credit`].
     released_streams: Vec<(u32, usize)>,
     /// More waits for a handler than it seems to keep up with: let it run.
@@ -292,6 +302,11 @@ where
             recv_stream_window: DEFAULT_CONNECTION_WINDOW_SIZE as i64,
             released: None,
             released_streams: Vec::new(),
+            receive_policy: None,
+            waiting: 0,
+            receive_changed: false,
+            stream_window: DEFAULT_CONNECTION_WINDOW_SIZE,
+            settings_sent: VecDeque::new(),
             behind: false,
             closed_streams: FxHashSet::default(),
             closed_order: VecDeque::new(),
@@ -333,6 +348,13 @@ where
     #[inline]
     pub fn with_stream_error_callback(mut self, callback: crate::StreamErrorCallback) -> Self {
         self.stream_error_callback = Some(callback);
+        self
+    }
+
+    /// Has `policy` decide the receive windows.
+    #[inline]
+    pub fn with_receive_policy(mut self, policy: Box<dyn crate::h2::ReceivePolicy>) -> Self {
+        self.receive_policy = Some(policy);
         self
     }
 
@@ -427,6 +449,8 @@ where
                 .write_window_update(&mut self.out, 0, window_update);
             self.recv_window += i64::from(window_update);
         }
+        self.stream_window = self.opts.initial_stream_window_size;
+        self.settings_sent.push_back(self.stream_window);
         // Until the peer has our SETTINGS, it may go by the protocol's default.
         self.recv_stream_window = i64::from(
             self.opts
@@ -440,6 +464,7 @@ where
             wake_tx.clone(),
             self.connection_step(),
             self.stream_step(),
+            self.receive_policy.as_ref().map(|policy| policy.guard()),
         ));
         self.wake_tx = Some(wake_tx);
         self.out.reserve(8 * 1024);

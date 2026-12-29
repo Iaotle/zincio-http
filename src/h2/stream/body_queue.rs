@@ -5,6 +5,7 @@
 //! once it is taken or thrown away. So the windows bound the queue.
 
 use std::{
+    any::Any,
     collections::VecDeque,
     sync::Arc,
     task::{Context, Poll, Waker},
@@ -26,12 +27,14 @@ pub(crate) struct Released {
     state: Mutex<ReleasedState>,
     /// Wakes the connection when it has credit worth a WINDOW_UPDATE to give back.
     wake_tx: kanal::AsyncSender<()>,
-    connection_step: usize,
-    stream_step: usize,
+    /// Held for as long as anything waits (`ReceivePolicy::guard`).
+    _guard: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 #[derive(Default)]
 struct ReleasedState {
+    connection_step: usize,
+    stream_step: usize,
     total: usize,
     streams: FxHashMap<u32, usize>,
 }
@@ -42,13 +45,24 @@ impl Released {
         wake_tx: kanal::AsyncSender<()>,
         connection_step: usize,
         stream_step: usize,
+        guard: Option<Arc<dyn Any + Send + Sync>>,
     ) -> Arc<Self> {
         Arc::new(Released {
-            state: Mutex::default(),
+            state: Mutex::new(ReleasedState {
+                connection_step,
+                stream_step,
+                ..Default::default()
+            }),
             wake_tx,
-            connection_step,
-            stream_step,
+            _guard: guard,
         })
+    }
+
+    #[inline]
+    pub(crate) fn set_steps(&self, connection_step: usize, stream_step: usize) {
+        let mut state = self.state.lock();
+        state.connection_step = connection_step;
+        state.stream_step = stream_step;
     }
 
     #[inline]
@@ -61,7 +75,7 @@ impl Released {
             state.total += bytes;
             let stream = state.streams.entry(stream_id).or_default();
             *stream += bytes;
-            *stream >= self.stream_step || state.total >= self.connection_step
+            *stream >= state.stream_step || state.total >= state.connection_step
         };
         if wake {
             let _ = self.wake_tx.try_send(());
@@ -243,7 +257,7 @@ mod tests {
         BodyReceiver,
     ) {
         let (wake_tx, wake_rx) = kanal::bounded_async(1);
-        let released = Released::new(wake_tx, 100, 50);
+        let released = Released::new(wake_tx, 100, 50, None);
         let (tx, rx) = body_queue(1, Arc::clone(&released));
         (released, wake_rx, tx, rx)
     }

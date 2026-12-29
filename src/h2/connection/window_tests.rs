@@ -20,6 +20,7 @@ struct Peer {
     ended: Vec<u32>,
     next_id: u32,
     greeted: bool,
+    initial: i64,
 }
 
 impl Peer {
@@ -31,8 +32,19 @@ impl Peer {
         self.decoder.extend(&buf[..n]);
         while let Some(frame) = self.decoder.next_frame().unwrap() {
             match frame {
-                Frame::Settings { ack: false, .. } => {
+                Frame::Settings {
+                    ack: false,
+                    settings,
+                } => {
                     self.greeted = true;
+                    let window = settings.iter().find(|setting| setting.id == 4);
+                    if let Some(window) = window {
+                        let window = i64::from(window.value);
+                        for stream in self.streams.values_mut() {
+                            *stream += window - self.initial;
+                        }
+                        self.initial = window;
+                    }
                     let mut out = Vec::new();
                     FrameWriter::new(DEFAULT_MAX_FRAME_SIZE).write_settings_ack(&mut out);
                     self.io.write_all(&out).await.unwrap();
@@ -74,7 +86,7 @@ impl Peer {
         self.encoder.encode(&fields, &mut block);
         let id = self.next_id;
         self.next_id += 2;
-        self.streams.insert(id, WINDOW);
+        self.streams.insert(id, self.initial);
         let mut out = Vec::new();
         FrameWriter::new(DEFAULT_MAX_FRAME_SIZE)
             .write_headers(&mut out, id, false, true, None, &block);
@@ -123,6 +135,14 @@ fn with_peer<Fut: Future<Output = ()> + 'static>(
     connection_window: i64,
     test: impl FnOnce(Peer) -> Fut + 'static,
 ) {
+    with_policy(connection_window, None, test);
+}
+
+fn with_policy<Fut: Future<Output = ()> + 'static>(
+    connection_window: i64,
+    policy: Option<Box<dyn crate::h2::ReceivePolicy>>,
+    test: impl FnOnce(Peer) -> Fut + 'static,
+) {
     zincio::RuntimeBuilder::new()
         .enable_timer(true)
         .build()
@@ -135,8 +155,9 @@ fn with_peer<Fut: Future<Output = ()> + 'static>(
                     initial_connection_window_size: connection_window as u32,
                     ..Default::default()
                 };
-                let served = Connection::new(server, None, None).handle(Arc::new(handler), options);
-                let _ = served.await;
+                let mut connection = Connection::new(server, None, None);
+                connection.receive_policy = policy;
+                let _ = connection.handle(Arc::new(handler), options).await;
             });
             io.write_all(CLIENT_PREFACE).await.unwrap();
             io.write_all(&client_script(|_, _| {})).await.unwrap();
@@ -151,6 +172,7 @@ fn with_peer<Fut: Future<Output = ()> + 'static>(
                 ended: Vec::new(),
                 next_id: 1,
                 greeted: false,
+                initial: WINDOW,
             };
             while peer.connection < connection_window || !peer.greeted {
                 peer.read().await;
@@ -275,5 +297,65 @@ fn a_peer_that_ignores_its_windows_is_stopped() {
         }
         assert_eq!(peer.resets[&id], Reason::FlowControlError.code());
         assert_eq!(peer.goaway, None);
+    });
+}
+
+/// Pays for what waits, and makes the streams' windows small once much does.
+struct Counting {
+    waiting: Arc<std::sync::atomic::AtomicUsize>,
+    guard: Arc<()>,
+}
+
+impl crate::h2::ReceivePolicy for Counting {
+    fn windows(&mut self, now: crate::h2::ReceiveState) -> crate::h2::ReceiveWindows {
+        self.waiting
+            .store(now.waiting, std::sync::atomic::Ordering::Relaxed);
+        crate::h2::ReceiveWindows {
+            connection: 100_000,
+            stream: if now.waiting > 40_000 { 20_000 } else { 65_535 },
+        }
+    }
+
+    fn guard(&self) -> Arc<dyn std::any::Any + Send + Sync> {
+        Arc::clone(&self.guard) as _
+    }
+}
+
+#[test]
+fn a_policy_holds_back_the_streams_that_are_not_read() {
+    let waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let guard = Arc::new(());
+    let policy = Counting {
+        waiting: Arc::clone(&waiting),
+        guard: Arc::clone(&guard),
+    };
+    with_policy(WINDOW, Some(Box::new(policy)), |mut peer| async move {
+        let unread = peer.open("/unread", None).await;
+        peer.send(unread, 5, 10_000, 0).await;
+        while peer.initial != 20_000 || peer.connection < 80_000 {
+            peer.read().await;
+        }
+        assert_eq!(peer.streams[&unread], 20_000 - 50_000);
+        // Another goes on beside it, whatever is lost to padding and resets.
+        for _ in 0..20 {
+            let id = peer.open("/read", None).await;
+            assert_eq!(peer.streams[&id], 20_000);
+            peer.send(id, 10, 10_000, 200).await;
+            peer.push(id, 0, 0, true).await;
+        }
+        while waiting.load(std::sync::atomic::Ordering::Relaxed) != 50_000 {
+            zincio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // Past its smaller window, once it has acknowledged that.
+        peer.push(unread, 1, 0, false).await;
+        while !peer.resets.contains_key(&unread) {
+            peer.read().await;
+        }
+        assert_eq!(peer.resets[&unread], Reason::FlowControlError.code());
+        assert_eq!(peer.goaway, None);
+        drop(peer);
+        while Arc::strong_count(&guard) > 1 {
+            zincio::time::sleep(Duration::from_millis(1)).await;
+        }
     });
 }

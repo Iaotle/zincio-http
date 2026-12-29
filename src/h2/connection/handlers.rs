@@ -159,6 +159,7 @@ where
             let (body_tx, body_rx) = body_queue(stream_id, Arc::clone(released));
             entry.body_tx = Some(body_tx);
             entry.body_rx = Some(body_rx);
+            self.receive_changed = true;
         }
         entry.wake_tx = Some(self.wake_tx.as_ref().expect("wake sender").clone());
         entry.pending_end_stream = end_stream;
@@ -408,7 +409,7 @@ where
 
     #[inline]
     pub(crate) fn stream_step(&self) -> usize {
-        Self::credit_step(self.opts.initial_stream_window_size)
+        Self::credit_step(self.stream_window)
     }
 
     /// Lets the peer send again what handlers have let go of (RFC 9113 Section 6.9).
@@ -416,13 +417,18 @@ where
     pub(crate) fn return_credit(&mut self) {
         let mut streams = std::mem::take(&mut self.released_streams);
         if let Some(released) = &self.released {
-            self.recv_released += released.take(&mut streams);
+            let bytes = released.take(&mut streams);
+            self.recv_released += bytes;
+            self.waiting -= bytes;
+            self.receive_changed |= bytes > 0;
         }
         for (stream_id, bytes) in streams.drain(..) {
             self.return_stream_credit(stream_id, bytes);
         }
         self.released_streams = streams;
-        if self.recv_released >= self.connection_step() {
+        if self.receive_policy.is_some() {
+            self.ask_policy();
+        } else if self.recv_released >= self.connection_step() {
             let bytes = std::mem::take(&mut self.recv_released);
             self.recv_window += bytes as i64;
             self.writer
@@ -445,10 +451,58 @@ where
         }
     }
 
+    /// Gives the connection the windows its policy wants for it now.
+    fn ask_policy(&mut self) {
+        if !std::mem::take(&mut self.receive_changed) {
+            return;
+        }
+        let Some(policy) = &mut self.receive_policy else {
+            return;
+        };
+        let settled = self.settings_sent.is_empty();
+        let windows = policy.windows(crate::h2::ReceiveState {
+            waiting: self.waiting,
+            open: usize::try_from(self.recv_window).unwrap_or(0),
+            taken: std::mem::take(&mut self.recv_released),
+            settled,
+        });
+        let connection = u32::try_from(windows.connection.min(i32::MAX as usize)).unwrap_or(0);
+        let step = Self::credit_step(connection);
+        let more = i64::from(connection) - self.recv_window;
+        if more >= step as i64 {
+            self.recv_window += more;
+            self.writer
+                .write_window_update(&mut self.out, 0, more as u32);
+        }
+        if settled && windows.stream != self.stream_window {
+            let setting = Setting {
+                id: 0x04,
+                value: windows.stream,
+            };
+            self.writer.write_settings(&mut self.out, &[setting]);
+            self.stream_window = windows.stream;
+            self.settings_sent.push_back(windows.stream);
+            // A larger window may be used before the ACK, a smaller one counts from it.
+            if i64::from(windows.stream) > self.recv_stream_window {
+                self.expect_stream_window(windows.stream);
+            }
+        }
+        if let Some(released) = &self.released {
+            released.set_steps(step, self.stream_step());
+        }
+    }
+
     /// The peer goes by our SETTINGS from here on.
     #[inline]
     pub(crate) fn handle_settings_ack(&mut self) {
-        let window = i64::from(self.opts.initial_stream_window_size);
+        if let Some(window) = self.settings_sent.pop_front() {
+            self.expect_stream_window(window);
+            self.receive_changed = true;
+        }
+    }
+
+    fn expect_stream_window(&mut self, window: u32) {
+        let window = i64::from(window);
         let delta = window - self.recv_stream_window;
         if delta != 0 {
             self.recv_stream_window = window;
@@ -477,6 +531,7 @@ where
             return;
         }
         self.recv_window -= flow_len as i64;
+        self.receive_changed = true;
         // What the handler's queue takes gives its credit back from there.
         let mut unused = flow_len;
         let state = match self.streams.get_mut(&stream_id) {
@@ -505,6 +560,7 @@ where
                         let len = data.len();
                         if let Some(waiting) = entry.send_body(BodyMsg::Data(data)) {
                             unused -= len;
+                            self.waiting += len;
                             self.behind |= waiting > BEHIND;
                         }
                         StreamDataState::Ok
