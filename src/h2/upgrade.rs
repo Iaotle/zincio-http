@@ -25,6 +25,7 @@ pub(super) fn pair(
             send_stream,
             inner: inner_rx,
             buf: Bytes::new(),
+            shut: false,
         },
         UpgradedSendStreamTask {
             inner: Arc::new(inner_tx),
@@ -44,6 +45,8 @@ pub(super) struct H2Upgraded {
     send_stream: UpgradedSendStreamBridge,
     inner: super::stream::BodyReceiver,
     buf: Bytes,
+    // Our side has ended: the connection drops the stream then, and that is no error.
+    shut: bool,
 }
 
 impl tokio::io::AsyncRead for H2Upgraded {
@@ -58,8 +61,19 @@ impl tokio::io::AsyncRead for H2Upgraded {
         if self.buf.is_empty() {
             self.buf = loop {
                 match self.inner.poll_recv(cx) {
-                    Poll::Ready(None | Some(super::stream::BodyMsg::EndStream)) => {
+                    Poll::Ready(Some(super::stream::BodyMsg::EndStream)) => {
                         return Poll::Ready(Ok(()));
+                    }
+                    Poll::Ready(None) => {
+                        // The connection dropped the stream (reset, closed,
+                        // connection gone) before the peer ended its side.
+                        if self.shut {
+                            return Poll::Ready(Ok(()));
+                        }
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "stream closed before the end of the tunnel",
+                        )));
                     }
                     Poll::Ready(Some(super::stream::BodyMsg::Data(buf))) => {
                         if buf.has_remaining() {
@@ -110,6 +124,7 @@ impl AsyncWrite for H2Upgraded {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), std::io::Error>> {
+        self.shut = true;
         Pin::new(&mut self.send_stream).poll_shutdown(cx)
     }
 }
