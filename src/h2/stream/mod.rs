@@ -281,11 +281,18 @@ impl Body for H2Body {
             Poll::Ready(Some(BodyMsg::Trailers(trailers))) => {
                 Poll::Ready(Some(Ok(Frame::trailers(trailers))))
             }
-            // `None`: the connection dropped the stream (reset, closed,
-            // connection gone).
-            Poll::Ready(Some(BodyMsg::EndStream) | None) => {
+            Poll::Ready(Some(BodyMsg::EndStream)) => {
                 this.ended = true;
                 Poll::Ready(None)
+            }
+            Poll::Ready(None) => {
+                // The connection dropped the stream (reset, closed,
+                // connection gone) before the peer ended the body.
+                this.ended = true;
+                Poll::Ready(Some(Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "stream closed before the end of the request body",
+                ))))
             }
             Poll::Pending => {
                 if let Some(scb) = this.send_continue_body.as_ref() {
