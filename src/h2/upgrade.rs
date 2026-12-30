@@ -27,6 +27,7 @@ pub(super) fn pair(
             inner: Arc::new(inner_rx),
             inner_fut: None,
             buf: Bytes::new(),
+            shut: false,
         },
         UpgradedSendStreamTask {
             inner: Arc::new(inner_tx),
@@ -48,6 +49,8 @@ pub(super) struct H2Upgraded {
     // In an `Arc`, so the borrow held by `inner_fut` holds when the half moves.
     inner: Arc<kanal::AsyncReceiver<super::stream::BodyMsg>>,
     buf: Bytes,
+    // Our side has ended: the connection drops the stream then, and that is no error.
+    shut: bool,
 }
 
 impl tokio::io::AsyncRead for H2Upgraded {
@@ -77,9 +80,21 @@ impl tokio::io::AsyncRead for H2Upgraded {
                     self.inner_fut.as_mut().expect("inner_fut is Some")
                 };
                 match fut.poll_next_unpin(cx) {
-                    Poll::Ready(None) | Poll::Ready(Some(super::stream::BodyMsg::EndStream)) => {
+                    Poll::Ready(Some(super::stream::BodyMsg::EndStream)) => {
                         self.inner_fut = None;
                         return Poll::Ready(Ok(()));
+                    }
+                    Poll::Ready(None) => {
+                        // The connection dropped the stream (reset, closed,
+                        // connection gone) before the peer ended its side.
+                        self.inner_fut = None;
+                        if self.shut {
+                            return Poll::Ready(Ok(()));
+                        }
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "stream closed before the end of the tunnel",
+                        )));
                     }
                     Poll::Ready(Some(super::stream::BodyMsg::Data(buf)))
                         if !buf.has_remaining() =>
@@ -133,6 +148,7 @@ impl AsyncWrite for H2Upgraded {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), std::io::Error>> {
+        self.shut = true;
         Pin::new(&mut self.send_stream).poll_shutdown(cx)
     }
 }
