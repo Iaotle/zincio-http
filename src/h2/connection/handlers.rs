@@ -289,6 +289,7 @@ where
         // task and the request body.
         let wake_tx = entry.wake_tx.take().expect("wake sender");
         let msg_tx = entry.msg_tx.take().expect("message sender");
+        let failed = Arc::clone(&entry.failed);
         let body_rx = entry.body_rx.take();
         let reset_rx = entry.reset_rx.take().expect("reset receiver");
 
@@ -369,6 +370,7 @@ where
             reset_rx,
             msg_tx,
             wake_tx,
+            failed,
             early_hints_rx,
             send_continue,
             send_continue_body,
@@ -1075,11 +1077,16 @@ where
             // Leave flow-control-blocked streams in their channels so the
             // producer blocks (backpressure) instead of growing
             // `pending_data` without bound.
-            if self
+            if let Some(entry) = self
                 .streams
                 .get(stream_id)
-                .is_some_and(|e| !e.pending_data.is_empty())
+                .filter(|e| !e.pending_data.is_empty())
             {
+                // A reset does not wait for the window: what is queued goes.
+                if entry.failed.load(Ordering::Relaxed) {
+                    let error_code = Reason::InternalError.code();
+                    self.handle_stream_msg(*stream_id, StreamMsg::Reset { error_code });
+                }
                 continue;
             }
             let drained = match self.streams.get_mut(stream_id) {
@@ -1315,8 +1322,26 @@ where
     pub(crate) fn queue_outbound(&mut self) {
         if self.written.is_some() {
             self.outbound_waits = true;
+            self.reset_failed();
         } else {
             self.drain_outbound();
         }
+    }
+
+    /// Resets the streams whose response body failed, without what they have queued: the
+    /// peer may take long to read what is written before it.
+    fn reset_failed(&mut self) {
+        let mut ids = std::mem::take(&mut self.outbound_ids);
+        ids.clear();
+        let failed = self
+            .streams
+            .iter()
+            .filter(|(_, entry)| entry.response_started && entry.failed.load(Ordering::Relaxed));
+        ids.extend(failed.map(|(id, _)| *id));
+        for stream_id in &ids {
+            let error_code = Reason::InternalError.code();
+            self.handle_stream_msg(*stream_id, StreamMsg::Reset { error_code });
+        }
+        self.outbound_ids = ids;
     }
 }
