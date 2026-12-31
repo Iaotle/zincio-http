@@ -621,6 +621,12 @@ where
                     keep_alive = false;
                 }
 
+                if self.cancel_token.as_ref().is_some_and(|t| t.is_cancelled()) {
+                    // Graceful shutdown: this is the last response, and it has to say so,
+                    // or the client loses the request it sends next (RFC 9112 Section 9.6)
+                    keep_alive = false;
+                }
+
                 let mut was_upgraded = false;
                 if upgraded.load(std::sync::atomic::Ordering::Relaxed) {
                     was_upgraded = true;
