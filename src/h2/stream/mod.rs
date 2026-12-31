@@ -78,6 +78,8 @@ pub(crate) struct StreamEntry {
     pub(crate) reset_rx: Option<kanal::AsyncReceiver<u32>>,
     /// Wakes the drive loop when the task's channel is full.
     pub(crate) wake_tx: Option<kanal::AsyncSender<()>>,
+    /// The response body failed: its reset may be queued behind DATA.
+    pub(crate) failed: Arc<AtomicBool>,
     /// Field block fragments between HEADERS and END_HEADERS.
     pub(crate) field_block: Vec<u8>,
     /// The END_STREAM flag of the frame that opened the field block.
@@ -133,6 +135,7 @@ impl StreamEntry {
             body_rx: None,
             reset_rx: None,
             wake_tx: None,
+            failed: Arc::new(AtomicBool::new(false)),
             field_block: Vec::new(),
             pending_end_stream: false,
             request_started: false,

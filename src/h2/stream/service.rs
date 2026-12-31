@@ -45,6 +45,8 @@ pin_project! {
         // the channel, so responses are delivered even while the peer
         // idles.
         wake_tx: kanal::AsyncSender<()>,
+        // Set when the response body fails.
+        failed: Arc<AtomicBool>,
         queue: VecDeque<StreamMsg>,
         // Set once the terminal StreamMsg::Closed lands in the queue;
         // the task only drains from then on.
@@ -99,6 +101,7 @@ impl<Fut, ResB> StreamDriver<Fut, ResB> {
         reset_rx: kanal::AsyncReceiver<u32>,
         msg_tx: kanal::AsyncSender<StreamMsg>,
         wake_tx: kanal::AsyncSender<()>,
+        failed: Arc<AtomicBool>,
         early_hints_rx: EarlyHintsReceiver,
         send_continue: bool,
         send_continue_body: Option<Arc<AtomicBool>>,
@@ -115,6 +118,7 @@ impl<Fut, ResB> StreamDriver<Fut, ResB> {
             msg_tx,
             reset_rx,
             wake_tx,
+            failed,
             // Grows on demand; steady state holds only a few messages.
             queue: VecDeque::new(),
             done: false,
@@ -244,6 +248,7 @@ where
                         this.msg_tx_fut.as_mut(),
                         this.reset_rx,
                         this.wake_tx,
+                        this.failed,
                         headers,
                         first_frame,
                         body,
@@ -490,6 +495,7 @@ where
         mut msg_tx_fut: Pin<&mut Option<kanal::SendFuture<'static, StreamMsg>>>,
         reset_rx: &mut kanal::AsyncReceiver<u32>,
         wake_tx: &kanal::AsyncSender<()>,
+        failed: &AtomicBool,
         headers: &mut Option<http::response::Parts>,
         first_frame: &mut Option<http_body::Frame<Bytes>>,
         mut body: Pin<&mut ResB>,
@@ -570,6 +576,7 @@ where
                     }
                 }
                 Poll::Ready(Some(Err(_))) => {
+                    failed.store(true, Ordering::Relaxed);
                     let msg = StreamMsg::Reset {
                         error_code: crate::h2::error::Reason::InternalError.code(),
                     };

@@ -287,6 +287,7 @@ where
         // task and the request body.
         let wake_tx = entry.wake_tx.take().expect("wake sender");
         let msg_tx = entry.msg_tx.take().expect("message sender");
+        let failed = Arc::clone(&entry.failed);
         let body_rx = entry.body_rx.take();
         let reset_rx = entry.reset_rx.take().expect("reset receiver");
 
@@ -367,6 +368,7 @@ where
             reset_rx,
             msg_tx,
             wake_tx,
+            failed,
             early_hints_rx,
             send_continue,
             send_continue_body,
@@ -907,11 +909,16 @@ where
             // Leave flow-control-blocked streams in their channels so the
             // producer blocks (backpressure) instead of growing
             // `pending_data` without bound.
-            if self
+            if let Some(entry) = self
                 .streams
                 .get(stream_id)
-                .is_some_and(|e| !e.pending_data.is_empty())
+                .filter(|e| !e.pending_data.is_empty())
             {
+                // A reset does not wait for the window: what is queued goes.
+                if entry.failed.load(Ordering::Relaxed) {
+                    let error_code = Reason::InternalError.code();
+                    self.handle_stream_msg(*stream_id, StreamMsg::Reset { error_code });
+                }
                 continue;
             }
             let drained = match self.streams.get_mut(stream_id) {

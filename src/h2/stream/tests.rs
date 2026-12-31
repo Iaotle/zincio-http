@@ -311,6 +311,7 @@ fn stream_driver_drops_a_pending_send_before_its_sender() {
         reset_rx,
         msg_tx,
         wake_tx,
+        Arc::default(),
         early_hints_rx,
         false,
         None,
