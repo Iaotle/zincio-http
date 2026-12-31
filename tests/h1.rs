@@ -1101,6 +1101,17 @@ async fn test_ambiguous_body_length_is_refused() {
             "Transfer-Encoding: chunked\u{e9}",
             "Content-Length: 3\r\nTransfer-Encoding: chunked",
             "Transfer-Encoding: chunked\r\nContent-Length: 3",
+            "Content-Length: 0\r\nContent-Length: 5",
+            "Content-Length: 5\r\nX: y\r\ncontent-length: 0",
+            "Content-Length: 5\r\nContent-Length: 5\r\nContent-Length: 6",
+            "Content-Length: 5\r\nContent-Length: x",
+            "Transfer-Encoding: identity",
+            "Transfer-Encoding:",
+            "Transfer-Encoding: xchunked",
+            "Transfer-Encoding: chunked, identity",
+            "Transfer-Encoding: identity\r\nTransfer-Encoding: chunked",
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: identity",
+            "Transfer-Encoding: chunked\r\ntransfer-encoding: chunked",
         ] {
             let request =
                 format!("POST / HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n\r\n0\r\n\r\n");
@@ -1117,6 +1128,43 @@ async fn test_ambiguous_body_length_is_refused() {
             );
             assert_eq!(response.matches("HTTP/1.1 ").count(), 1, "{headers:?}");
             result.unwrap_err();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_clear_body_length_is_accepted() {
+    on_local(async {
+        for (headers, body) in [
+            ("Content-Length: 3", "abc"),
+            ("Content-Length: 3\r\nContent-Length: 3", "abc"),
+            ("Transfer-Encoding: chunked", "3\r\nabc\r\n0\r\n\r\n"),
+            ("Transfer-Encoding: CHUNKED ", "3\r\nabc\r\n0\r\n\r\n"),
+            ("Transfer-Encoding: gzip, chunked", "3\r\nabc\r\n0\r\n\r\n"),
+        ] {
+            // The request behind it on the same connection is read as one of its own.
+            let request = format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n\r\n{body}\
+                 GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            );
+            let (response, result) = round_trip(
+                |req| async {
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    Ok::<_, http::Error>(http::Response::new(Full::new(body)))
+                },
+                request.as_bytes(),
+            )
+            .await;
+
+            let response = String::from_utf8_lossy(&response);
+            assert_eq!(
+                response.matches("HTTP/1.1 200 OK\r\n").count(),
+                2,
+                "{headers:?}: {response}"
+            );
+            assert!(response.contains("\r\n\r\nabc"), "{headers:?}: {response}");
+            result.unwrap();
         }
     })
     .await;

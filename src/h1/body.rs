@@ -486,7 +486,8 @@ where
 /// What the connection needs to know of a request's head, noted while the head is
 /// parsed instead of looked up in its `HeaderMap` afterwards: six lookups, each a hash
 /// of the name, per request (iaotle/edge#10). Each value is the first such header's,
-/// read as `HeaderMap::get(..).to_str()` reads it, so the outcome is the same.
+/// read as `HeaderMap::get(..).to_str()` reads it, so the outcome is the same. Only the
+/// headers that frame the body count each time: they have to agree.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct HeadFacts {
     /// `Connection` names `close`.
@@ -495,10 +496,11 @@ pub(crate) struct HeadFacts {
     pub(crate) keep_alive: bool,
     /// `Content-Length`, when it parses.
     pub(crate) content_length: Option<u64>,
-    /// `Content-Length` is not a number, or `Transfer-Encoding` not text: the
-    /// request is refused (RFC 9112 6.3).
+    /// The body's length is not clear, and the request is refused (RFC 9112 6.3): a
+    /// `Content-Length` is not a number or differs from the one before it, or
+    /// `Transfer-Encoding` is repeated or does not end in `chunked`.
     pub(crate) malformed: bool,
-    /// `Transfer-Encoding` names `chunked`.
+    /// `Transfer-Encoding` ends in `chunked`.
     pub(crate) chunked: bool,
     /// `Trailer` is there and not empty.
     pub(crate) has_trailers: bool,
@@ -506,7 +508,7 @@ pub(crate) struct HeadFacts {
     pub(crate) write_trailers: bool,
     /// There is an `Upgrade` header.
     pub(crate) upgrade: bool,
-    /// Which of the names above have been seen (only the first of each counts).
+    /// Which of the names above have been seen.
     seen: u8,
 }
 
@@ -547,16 +549,22 @@ impl HeadFacts {
                     }
                 }
             }
-            14 if name.eq_ignore_ascii_case("content-length") && self.first(2) => {
+            14 if name.eq_ignore_ascii_case("content-length") => {
                 // `parse` would take a sign.
-                self.content_length = visible(value)
+                let length = visible(value)
                     .filter(|v| v.as_bytes().first().is_some_and(u8::is_ascii_digit))
                     .and_then(|v| v.parse::<u64>().ok());
-                self.malformed |= self.content_length.is_none();
+                if self.first(2) {
+                    self.content_length = length;
+                }
+                self.malformed |= length.is_none() || length != self.content_length;
             }
-            17 if name.eq_ignore_ascii_case("transfer-encoding") && self.first(4) => {
-                self.chunked = names(value, "chunked");
-                self.malformed |= visible(value).is_none();
+            17 if name.eq_ignore_ascii_case("transfer-encoding") => {
+                self.chunked = visible(value)
+                    .and_then(|v| v.rsplit(',').next())
+                    .is_some_and(|last| last.trim().eq_ignore_ascii_case("chunked"));
+                let repeated = !self.first(4);
+                self.malformed |= repeated || !self.chunked;
             }
             7 if name.eq_ignore_ascii_case("trailer") && self.first(8) => {
                 self.has_trailers = visible(value).is_some_and(|s| !s.is_empty());

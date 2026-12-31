@@ -37,6 +37,7 @@
 - The HTTP/1.x server now rejects chunks that are not terminated by a CRLF (except for the terminating chunk).
 - The HTTP/1.x server now returns 431 error by default when requests sent too large header block instead of 400.
 - The HTTP/1.x server now strictly rejects requests that are ambiguous about content representation (`Content-Length` and `Transfer-Encoding` headers).
+- The HTTP/1.x server now refuses requests with differing `Content-Length` headers, with more than one `Transfer-Encoding` header, or with a `Transfer-Encoding` that does not end in `chunked`.
 - The HTTP/2 server now immediately marks streams exceeding the concurrent stream limit as closed.
 - The HTTP/2 server now properly advertises maximum header list size setting.
 - The HTTP/3 server now checks the request body size against declared `Content-Length` value (similarly to the HTTP/2 server).
