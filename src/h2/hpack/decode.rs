@@ -72,7 +72,9 @@ impl Decoder {
     }
 
     /// Decodes a complete header block. The dynamic table is updated
-    /// across calls.
+    /// across calls, also by the part of a block that is past the maximum
+    /// header list size: after `HeaderListTooLarge` the table is still in step
+    /// with the encoder's. After any other error it is not.
     #[inline]
     pub fn decode(&mut self, buf: &[u8], list_size: &mut usize) -> Result<Vec<Header>, HpackError> {
         #[cfg(feature = "unstable-internals")]
@@ -98,10 +100,9 @@ impl Decoder {
                     let index = integer::decode(buf, &mut off, 7, byte)? as usize;
                     let entry = self.table.get(index).ok_or(HpackError::InvalidIndex)?;
                     *list_size += entry.size();
-                    if *list_size > self.max_header_list_size {
-                        return Err(HpackError::HeaderListTooLarge);
+                    if *list_size <= self.max_header_list_size {
+                        headers.push(entry);
                     }
-                    headers.push(entry);
                 }
                 Representation::LiteralWithIndexing
                 | Representation::LiteralWithoutIndexing
@@ -124,7 +125,9 @@ impl Decoder {
                         Bytes::from(name)
                     } else {
                         let entry = self.table.get(index).ok_or(HpackError::InvalidIndex)?;
-                        Bytes::copy_from_slice(entry.name())
+                        // Shared, not copied: a block is decoded to its end however
+                        // often it repeats a long name.
+                        entry.name_bytes().clone()
                     };
 
                     let (_, value) = string::decode(buf, &mut off, self.max_header_list_size)?;
@@ -135,13 +138,9 @@ impl Decoder {
                         self.table.add(header.clone());
                     }
 
-                    // Check the list size after applying the field update so
-                    // the dynamic table stays in sync if this fails.
-                    if *list_size > self.max_header_list_size {
-                        return Err(HpackError::HeaderListTooLarge);
+                    if *list_size <= self.max_header_list_size {
+                        headers.push(header);
                     }
-
-                    headers.push(header);
                 }
                 Representation::SizeUpdate => {
                     if !can_resize {
@@ -156,6 +155,9 @@ impl Decoder {
             }
         }
 
+        if *list_size > self.max_header_list_size {
+            return Err(HpackError::HeaderListTooLarge);
+        }
         Ok(headers)
     }
 }
@@ -568,6 +570,31 @@ mod tests {
             decoder.decode(&wire, &mut 0),
             Err(HpackError::HeaderListTooLarge)
         ));
+    }
+
+    #[test]
+    fn a_list_over_the_limit_is_decoded_to_its_end() {
+        let mut decoder = Decoder::new(4096);
+        decoder.set_max_header_list_size(100);
+        // Three fields of 1 + 30 + 32 octets, put in the table; the second one
+        // takes the list over the limit.
+        let mut wire = Vec::new();
+        for name in [b'a', b'b', b'c'] {
+            wire.extend([0x40, 0x01, name, 30]);
+            wire.extend([name; 30]);
+        }
+        assert_eq!(
+            decoder.decode(&wire, &mut 0),
+            Err(HpackError::HeaderListTooLarge)
+        );
+        // Index 62 is the newest entry.
+        for (index, name) in [(62, b"c"), (63, b"b"), (64, b"a")] {
+            let headers = decoder.decode(&[0x80 | index], &mut 0).unwrap();
+            assert_eq!(headers[0].name(), name);
+        }
+        // An error in the part past the limit is not hidden by it.
+        wire.push(0x80);
+        assert_eq!(decoder.decode(&wire, &mut 0), Err(HpackError::InvalidIndex));
     }
 
     #[test]

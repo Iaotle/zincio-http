@@ -929,3 +929,42 @@ fn the_block_of_headers_after_the_requests_end_reaches_the_hpack_table() {
     assert!(!conn.streams.contains_key(&1));
     assert_eq!(newest_table_value(&mut conn), b"late");
 }
+
+#[test]
+fn a_header_list_over_the_limit_leaves_the_hpack_table_in_step() {
+    // Stream 1 is over the limit at `x-big`; `x-after` follows it into the table.
+    let big = "a".repeat(120);
+    let mut first = get_block_indexing("x-big", &big);
+    first.extend_from_slice(b"\x40\x07x-after\x01v");
+    // Stream 3 names the newest entry of the peer's table, `x-after: v`.
+    let mut second = GET_WITHOUT_INDEXING.to_vec();
+    second.push(0x80 | 62);
+
+    let script = client_script(|writer, out| {
+        writer.write_headers(out, 1, true, true, None, &first);
+        writer.write_headers(out, 3, true, true, None, &second);
+    });
+    let reply = run_connection_with(
+        CLIENT_PREFACE,
+        &script,
+        Some(Duration::from_secs(5)),
+        ConnectionOptions {
+            // The request alone is 166 octets, with `x-big` 323, with `x-after` 206.
+            max_header_list_size: 300,
+            ..Default::default()
+        },
+    );
+    let decoded = decode_frames(&reply);
+    assert!(
+        decoded
+            .iter()
+            .any(|f| matches!(f, Frame::Reset { stream_id: 1, .. })),
+        "stream 1 is over the limit: {decoded:?}"
+    );
+    assert!(
+        decoded
+            .iter()
+            .all(|f| !matches!(f, Frame::Reset { stream_id: 3, .. } | Frame::GoAway { .. })),
+        "stream 3 is valid and within the limit: {decoded:?}"
+    );
+}
