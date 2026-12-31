@@ -1,7 +1,7 @@
 use std::io::IoSlice;
 
 use futures_util::FutureExt;
-use http::{header, HeaderMap, HeaderValue, Response, Version};
+use http::{header, HeaderMap, HeaderValue, Response, StatusCode, Version};
 use http_body::Body;
 use http_body_util::BodyExt;
 use tokio::io::AsyncWriteExt;
@@ -91,7 +91,7 @@ where
                 .transpose()?
         };
 
-        let (parts, body, chunked) = if !is_head {
+        let (parts, body, chunked) = if !is_head && !is_bodiless(response.status()) {
             let (parts, body) = response.into_parts();
             (parts, Some(body), chunked)
         } else {
@@ -129,7 +129,7 @@ where
             self.write_buf.push(IoSlice::new(head));
         }
 
-        if !chunked {
+        if !chunked && body.is_some() {
             if let Some(content_length) = content_length {
                 if let Some(zero_copy) = parts.extensions.get::<ZerocopyResponse>() {
                     if zerocopy.enabled() {
@@ -308,4 +308,14 @@ where
 
         Ok(())
     }
+}
+
+/// Whether a response with this status ends with its head, whatever its fields say
+/// (RFC 9112 Section 6.3). A 304 may carry the `Content-Length` of the response it
+/// stands for (RFC 9110 Section 8.6).
+#[inline]
+fn is_bodiless(status: StatusCode) -> bool {
+    status.is_informational()
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_MODIFIED
 }

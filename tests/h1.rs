@@ -178,6 +178,42 @@ async fn test_keep_alive() {
     .await;
 }
 
+/// A 304 may name the length of the response it stands for (RFC 9110 Section 8.6). It
+/// ends with its head, as a 204 does, and the connection goes on.
+#[tokio::test]
+async fn test_responses_without_body_end_with_their_head() {
+    on_local(async {
+        let (response, result) = round_trip(
+            |req| async move {
+                let (status, length, body) = match req.uri().path() {
+                    "/not-modified" => (304u16, "1234", ""),
+                    "/no-content" => (204, "5", "stray"),
+                    _ => (200, "5", "Hello"),
+                };
+                http::Response::builder()
+                    .status(status)
+                    .header("content-length", length)
+                    .body(Full::new(Bytes::from_static(body.as_bytes())))
+            },
+            b"GET /not-modified HTTP/1.1\r\nHost: localhost\r\n\r\n\
+              GET /no-content HTTP/1.1\r\nHost: localhost\r\n\r\n\
+              GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        result.unwrap();
+
+        let response = String::from_utf8(response).unwrap();
+        let parts: Vec<&str> = response.split("\r\n\r\n").collect();
+        assert_eq!(parts.len(), 4, "three heads and one body: {response:?}");
+        assert!(parts[0].starts_with("HTTP/1.1 304 Not Modified\r\n"));
+        assert!(parts[0].contains("\r\ncontent-length: 1234"));
+        assert!(parts[1].starts_with("HTTP/1.1 204 No Content\r\n"));
+        assert!(parts[2].starts_with("HTTP/1.1 200 OK\r\n"));
+        assert_eq!(parts[3], "Hello");
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn test_connection_close() {
     on_local(async {
@@ -951,6 +987,40 @@ mod zerocopy {
             assert!(text[first..].contains("HTTP/1.1 200 OK"), "{text}");
             assert!(text.ends_with("\r\n\r\nplain"), "{text}");
             assert_eq!(sent.get(), 11, "the stream sent the file itself");
+            server_task.await.unwrap().unwrap();
+        })
+        .await
+    }
+
+    /// A 304 has no body, also when the response it stands for is sent from a file.
+    #[tokio::test]
+    async fn a_304_sends_nothing_of_its_descriptor() {
+        on_local(async {
+            let (mut client_io, server_io) = tokio::io::duplex(1 << 16);
+            let sent = Rc::new(Cell::new(0));
+            let io = SelfSending {
+                io: server_io,
+                sent: Rc::clone(&sent),
+            };
+            let server =
+                Http1::new(io, Http1Options::new().header_read_timeout(None)).zerocopy_by_io();
+            let server_task = tokio::task::spawn_local(server.handle(|_req| async {
+                let mut response = http::Response::builder()
+                    .status(304)
+                    .header(http::header::CONTENT_LENGTH, "11")
+                    .body(Full::new(Bytes::new()))?;
+                install_zerocopy_fd(&mut response, file_with(b"from a file"));
+                Ok::<_, http::Error>(response)
+            }));
+            client_io
+                .write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut response = String::new();
+            client_io.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 304 "), "{response:?}");
+            assert!(response.ends_with("\r\n\r\n"), "{response:?}");
+            assert_eq!(sent.get(), 0);
             server_task.await.unwrap().unwrap();
         })
         .await
