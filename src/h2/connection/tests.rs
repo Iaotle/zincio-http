@@ -794,6 +794,45 @@ fn complete_field_block_within_limit_is_not_reset() {
 }
 
 #[test]
+fn a_stream_closed_inside_its_trailers_leaves_the_connection_open() {
+    // The answer ends the stream between the HEADERS frame of the trailers and
+    // their CONTINUATION frame.
+    let (_client, server) = tokio::io::duplex(1 << 16);
+    let mut conn = Connection::new(server, Some(Duration::from_secs(5)), None);
+    let trailers = b"\x40\x03x-t\x05value";
+    inject_dispatched_stream(&mut conn, 1);
+    conn.highest_stream_id = 1;
+
+    // Through the codec, which knows that the block is open.
+    let mut wire = Vec::new();
+    let writer = FrameWriter::new(DEFAULT_MAX_FRAME_SIZE);
+    writer.write_headers(&mut wire, 1, true, false, None, &trailers[..4]);
+    conn.decoder.extend(&wire);
+    conn.decoder.next_frame().expect("a valid frame");
+    conn.handle_headers_frame(1, true, false, &trailers[..4]);
+
+    conn.mark_closed(1);
+    conn.streams.remove(&1);
+    conn.handle_continuation(1, true, &trailers[4..]);
+    assert!(!conn.closing, "{:?}", conn.connection_error);
+    assert_eq!(newest_table_value(&mut conn), b"value");
+}
+
+#[test]
+fn headers_on_a_closed_stream_whose_request_had_ended_are_a_connection_error() {
+    // RFC 9113 Section 5.1.1: the peer uses a stream id a second time.
+    let (_client, server) = tokio::io::duplex(1 << 16);
+    let mut conn = Connection::new(server, Some(Duration::from_secs(5)), None);
+    inject_dispatched_stream(&mut conn, 1);
+    conn.highest_stream_id = 1;
+    conn.streams.get_mut(&1).expect("stream 1").remote_ended = true;
+    conn.mark_closed(1);
+    conn.streams.remove(&1);
+    conn.handle_headers_frame(1, true, true, &valid_get_block());
+    assert!(conn.closing);
+}
+
+#[test]
 fn frames_after_a_peer_goaway_are_answered_before_closing() {
     // RFC 9113 Section 6.8: a GOAWAY stops new streams, not the connection.
     let mut script = client_script(|_, _| {});

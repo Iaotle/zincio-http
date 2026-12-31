@@ -193,6 +193,9 @@ pub struct Connection<Io> {
     closed_streams: FxHashSet<u32>,
     /// LRU order for `closed_streams`.
     closed_order: VecDeque<u32>,
+    /// The `closed_streams` whose request had not ended: the peer may still send
+    /// its trailers.
+    closed_early: FxHashSet<u32>,
     /// Behavior options (used by [`Connection::handle`]).
     opts: ConnectionOptions,
     /// Time allowed for a stream's header block to complete.
@@ -272,6 +275,7 @@ where
             conn_window: DEFAULT_CONNECTION_WINDOW_SIZE as i64,
             closed_streams: FxHashSet::default(),
             closed_order: VecDeque::new(),
+            closed_early: FxHashSet::default(),
             opts: ConnectionOptions::default(),
             local_error_resets: 0,
             pending_accept_resets: 0.0,

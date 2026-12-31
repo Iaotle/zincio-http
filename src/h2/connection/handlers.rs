@@ -138,6 +138,15 @@ where
             self.goaway(Reason::ProtocolError, b"headers on invalid stream");
             return;
         }
+        if self.closed_early.contains(&stream_id) {
+            // Trailers of a request that was answered or reset before it ended:
+            // no new stream, and nobody is left to read them.
+            if end_stream {
+                self.closed_early.remove(&stream_id);
+            }
+            self.discard_block(stream_id, end_headers, block);
+            return;
+        }
         if stream_id <= self.highest_stream_id {
             // Stream ids must increase (RFC 9113 Section 5.1.1):
             // connection error PROTOCOL_ERROR.
@@ -147,6 +156,9 @@ where
         self.highest_stream_id = stream_id;
         if self.streams.len() as u32 >= self.opts.max_concurrent_streams {
             self.mark_closed(stream_id);
+            if !end_stream {
+                self.closed_early.insert(stream_id);
+            }
             self.report_stream_error(
                 stream_id,
                 format!(
@@ -413,15 +425,30 @@ where
 
     /// Remembers a closed stream so its frames are not treated as idle
     /// (RFC 9113 Section 5.1). Bounded to 4096 entries via LRU eviction.
+    /// Called before the entry is removed, which knows what may still come.
     #[inline]
     pub(crate) fn mark_closed(&mut self, stream_id: u32) {
         if self.closed_streams.len() >= 4096 {
             if let Some(old) = self.closed_order.pop_front() {
                 self.closed_streams.remove(&old);
+                self.closed_early.remove(&old);
             }
         }
         if self.closed_streams.insert(stream_id) {
             self.closed_order.push_back(stream_id);
+        }
+        if let Some(entry) = self.streams.get_mut(&stream_id) {
+            if !entry.remote_ended && !entry.pending_end_stream {
+                self.closed_early.insert(stream_id);
+            }
+            if self.decoder.block_stream() == Some(stream_id) {
+                // The rest of its field block is still to come.
+                self.discarded_block = Some(DiscardedBlock {
+                    stream_id,
+                    block: entry.take_block(),
+                    frames: entry.continuation_frames,
+                });
+            }
         }
     }
 
