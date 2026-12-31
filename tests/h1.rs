@@ -356,6 +356,53 @@ async fn test_fragmented_non_vectored() {
     .await;
 }
 
+/// The answer to a request in flight at a graceful shutdown is the connection's last, and
+/// says so (RFC 9112 Section 9.6). The one before the shutdown does not.
+#[tokio::test]
+async fn test_response_during_graceful_shutdown_says_close() {
+    on_local(async {
+        let token = tokio_util::sync::CancellationToken::new();
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let handler_token = token.clone();
+        let server_task = tokio::task::spawn_local(
+            Http1::new(server_io, Http1Options::new().header_read_timeout(None))
+                .graceful_shutdown_token(token)
+                .handle(move |req| {
+                    let token = handler_token.clone();
+                    async move {
+                        if req.uri().path() == "/in-flight" {
+                            token.cancel();
+                        }
+                        http::Response::builder().body(Full::new(Bytes::from_static(b"Hello")))
+                    }
+                }),
+        );
+        let (mut reader, mut writer) = tokio::io::split(client_io);
+
+        writer
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut first = Vec::new();
+        while !first.ends_with(b"\r\n\r\nHello") {
+            assert_ne!(reader.read_buf(&mut first).await.unwrap(), 0);
+        }
+        let first = String::from_utf8(first).unwrap();
+        assert!(!first.contains("connection: "), "{first:?}");
+
+        writer
+            .write_all(b"GET /in-flight HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut last = String::new();
+        reader.read_to_string(&mut last).await.unwrap();
+        assert!(last.contains("\r\nconnection: close\r\n"), "{last:?}");
+        assert!(last.ends_with("\r\n\r\nHello"), "{last:?}");
+        server_task.await.unwrap().unwrap();
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn test_chunked_response() {
     on_local(async {
