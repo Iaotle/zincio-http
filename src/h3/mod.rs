@@ -935,7 +935,9 @@ where
             // Human-readable detail for `closing_with`.
             let mut closing_detail: Option<String> = None;
             let mut outcome: Option<Result<(), std::io::Error>> = None;
-            let mut last_request_id = 0u64;
+            // The first request that has not been accepted: what a GOAWAY names
+            // (RFC 9114 Section 5.2).
+            let mut next_request_id = 0u64;
 
             // Open the control plane and write the initial SETTINGS.
             std::future::poll_fn(|cx| -> Poll<Result<(), std::io::Error>> {
@@ -1079,7 +1081,7 @@ where
                         )));
                     }
                     if controls.goaway_sent().is_none() {
-                        controls.send_goaway(last_request_id);
+                        controls.send_goaway(next_request_id);
                     }
                     if ongoing.is_empty() {
                         // Let the sender flush the last response before
@@ -1107,7 +1109,6 @@ where
                     match conn.poll_accept(cx) {
                         Poll::Ready(Ok(Some(stream))) => {
                             let id = stream.id();
-                            last_request_id = last_request_id.max(id);
                             if let Some(sleep) = accept_sleep.as_mut() {
                                 if let Some(timeout) = options.accept_timeout {
                                     sleep.reset(Instant::now() + timeout);
@@ -1117,12 +1118,9 @@ where
                             } else {
                                 accept_sleep = None;
                             }
-                            if shutdown
-                                && (controls.goaway_sent().is_none()
-                                    || id > controls.goaway_sent().unwrap_or(u64::MAX))
-                            {
-                                // A request after our GOAWAY: reject it
-                                // (RFC 9114 Section 5.2).
+                            if shutdown && controls.goaway_sent().is_none_or(|first| id >= first) {
+                                // A request our GOAWAY said would not be processed:
+                                // reject it (RFC 9114 Section 5.2).
                                 let mut rejected = RequestStream::new(
                                     stream,
                                     Arc::clone(&shared),
@@ -1130,6 +1128,9 @@ where
                                 );
                                 let _ = rejected.poll_reset(cx, H3_REQUEST_REJECTED);
                             } else {
+                                // Ids of client-initiated bidirectional streams are
+                                // four apart (RFC 9000 Section 2.1).
+                                next_request_id = next_request_id.max(id + 4);
                                 let (end_tx, end_rx) = oneshot::async_channel();
                                 ongoing.push(end_rx);
                                 let request_stream =
