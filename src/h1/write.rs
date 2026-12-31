@@ -37,32 +37,40 @@ where
             }
         }
 
+        // Such a response gets no framing headers either: a 1xx or 204 must not have them
+        // (RFC 9110 Section 8.6, RFC 9112 Section 6.1), and a length made up for a 304
+        // would be taken for that of the response it stands for.
+        let bodiless = is_bodiless(response.status());
+
         // If the body has a size hint, set the Content-Length header if it's not already set
-        if let Some(suggested_content_length) = response.body().size_hint().exact() {
-            let headers = response.headers_mut();
-            if !headers.contains_key(header::CONTENT_LENGTH) {
-                headers.insert(header::CONTENT_LENGTH, suggested_content_length.into());
+        if !bodiless {
+            if let Some(suggested_content_length) = response.body().size_hint().exact() {
+                let headers = response.headers_mut();
+                if !headers.contains_key(header::CONTENT_LENGTH) {
+                    headers.insert(header::CONTENT_LENGTH, suggested_content_length.into());
+                }
             }
         }
 
         // Responses with trailers require chunked encoding.
-        let chunked = write_trailers
-            || response
-                .headers()
-                .get(header::TRANSFER_ENCODING)
-                .map(|v| {
-                    v.to_str().ok().is_some_and(|s| {
-                        s.split(',')
-                            .any(|s| s.trim().eq_ignore_ascii_case("chunked"))
+        let chunked = !bodiless
+            && (write_trailers
+                || response
+                    .headers()
+                    .get(header::TRANSFER_ENCODING)
+                    .map(|v| {
+                        v.to_str().ok().is_some_and(|s| {
+                            s.split(',')
+                                .any(|s| s.trim().eq_ignore_ascii_case("chunked"))
+                        })
                     })
-                })
-                .unwrap_or_else(|| {
-                    response
-                        .headers()
-                        .get(header::CONTENT_LENGTH)
-                        .and_then(|v| v.to_str().ok())
-                        .is_none_or(|s| s.parse::<u64>().is_err())
-                });
+                    .unwrap_or_else(|| {
+                        response
+                            .headers()
+                            .get(header::CONTENT_LENGTH)
+                            .and_then(|v| v.to_str().ok())
+                            .is_none_or(|s| s.parse::<u64>().is_err())
+                    }));
 
         if chunked {
             response.headers_mut().insert(
@@ -76,7 +84,7 @@ where
             {}
         }
 
-        let content_length = if chunked {
+        let content_length = if chunked || bodiless {
             None
         } else {
             response
@@ -91,7 +99,7 @@ where
                 .transpose()?
         };
 
-        let (parts, body, chunked) = if !is_head && !is_bodiless(response.status()) {
+        let (parts, body, chunked) = if !is_head && !bodiless {
             let (parts, body) = response.into_parts();
             (parts, Some(body), chunked)
         } else {

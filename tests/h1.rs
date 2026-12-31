@@ -214,6 +214,39 @@ async fn test_responses_without_body_end_with_their_head() {
     .await;
 }
 
+/// No Content-Length or Transfer-Encoding is made up for a response without a body
+/// (RFC 9110 Section 8.6, RFC 9112 Section 6.1), also when the client takes trailers.
+#[tokio::test]
+async fn test_responses_without_body_get_no_framing_headers() {
+    on_local(async {
+        for status in [204u16, 304] {
+            for te in ["", "TE: trailers\r\n"] {
+                let request =
+                    format!("GET / HTTP/1.1\r\nHost: localhost\r\n{te}Connection: close\r\n\r\n");
+                let (response, result) = round_trip(
+                    move |_req| async move {
+                        http::Response::builder()
+                            .status(status)
+                            .body(Empty::<Bytes>::new())
+                    },
+                    request.as_bytes(),
+                )
+                .await;
+                result.unwrap();
+                let response = String::from_utf8(response).unwrap();
+                assert!(
+                    response.starts_with(&format!("HTTP/1.1 {status} ")),
+                    "{response:?}"
+                );
+                assert!(!response.contains("content-length"), "{response:?}");
+                assert!(!response.contains("transfer-encoding"), "{response:?}");
+                assert!(response.ends_with("\r\n\r\n"), "{response:?}");
+            }
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn test_connection_close() {
     on_local(async {
