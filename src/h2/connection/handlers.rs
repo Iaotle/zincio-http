@@ -518,6 +518,13 @@ where
             format!("reset by peer with code {error_code:#x} ({reason_name})"),
         );
         if !entry.response_started {
+            // Refilled first: a burst long ago must not count against this reset.
+            let now = std::time::Instant::now();
+            let elapsed = now.saturating_duration_since(self.pending_accept_since);
+            let drained = elapsed.as_secs_f64() * PENDING_ACCEPT_RESETS_PER_SECOND;
+            self.pending_accept_resets = (self.pending_accept_resets - drained).max(0.0);
+            self.pending_accept_since = now;
+
             // Mitigate CVE-2023-44487 rapid reset
             if let Some(max) = self.opts.max_pending_accept_reset_streams {
                 if self.pending_accept_resets as usize >= max {
@@ -525,12 +532,7 @@ where
                     return;
                 }
             }
-
-            let now = std::time::Instant::now();
-            let elapsed = now.saturating_duration_since(self.pending_accept_since);
-            let drained = elapsed.as_secs_f64() * PENDING_ACCEPT_RESETS_PER_SECOND;
-            self.pending_accept_resets = (self.pending_accept_resets - drained).max(0.0) + 1.0;
-            self.pending_accept_since = now;
+            self.pending_accept_resets += 1.0;
         }
         self.mark_closed(stream_id);
         // Unblock the task: the body reader reports the reset and the
