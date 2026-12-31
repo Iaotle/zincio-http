@@ -219,6 +219,31 @@ fn full_request_exchange() {
 }
 
 #[test]
+fn a_request_dropped_before_its_end_leaves_no_record() {
+    let (shared, mut enc) = shared_and_peer_encoder();
+    let section = enc.encode_section(0, &request_lines("POST", "/submit"));
+    shared
+        .decoder
+        .lock()
+        .feed_encoder_stream(&section.encoder_stream)
+        .expect("valid");
+    let mut wire = BytesMut::new();
+    Frame::Headers(section.block).encode(&mut wire);
+    Frame::Data(Bytes::from_static(b"unread")).encode(&mut wire);
+
+    let mut stream = MockBidi::new(0);
+    stream.feed(&wire);
+    let mut request = RequestStream::new(Box::new(stream), Arc::clone(&shared), false);
+    assert!(matches!(
+        request.poll_headers(&mut cx()),
+        Poll::Ready(Ok(Some(_)))
+    ));
+    assert_eq!(shared.decoder.lock().accounted_streams(), 1);
+    drop(request);
+    assert_eq!(shared.decoder.lock().accounted_streams(), 0);
+}
+
+#[test]
 fn request_without_body_is_finished_by_fin() {
     let (shared, mut enc) = shared_and_peer_encoder();
     let mut wire = BytesMut::new();

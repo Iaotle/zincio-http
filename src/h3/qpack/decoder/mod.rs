@@ -444,6 +444,12 @@ impl Decoder {
         Ok(Some(headers))
     }
 
+    /// The number of streams whose field-section size is on record.
+    #[cfg(test)]
+    pub(crate) fn accounted_streams(&self) -> usize {
+        self.section_size_by_stream.len()
+    }
+
     /// Notifies that a stream finished: its field-section budget is released.
     #[inline]
     pub fn stream_finished(&mut self, stream_id: u64) {

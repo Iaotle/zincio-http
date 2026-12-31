@@ -204,6 +204,15 @@ pub(crate) struct RequestStream {
     send_buf: VecDeque<Bytes>,
 }
 
+impl Drop for RequestStream {
+    /// Releases the stream's field-section budget when the request was not read
+    /// to its end; the decoder would keep it for as long as the connection lasts.
+    #[inline]
+    fn drop(&mut self) {
+        self.shared.decoder.lock().stream_finished(self.stream_id);
+    }
+}
+
 impl RequestStream {
     /// Wraps an accepted request stream.
     #[inline]
