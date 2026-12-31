@@ -1,7 +1,7 @@
 use std::io::IoSlice;
 
 use futures_util::FutureExt;
-use http::{header, HeaderMap, HeaderValue, Response, Version};
+use http::{header, HeaderMap, HeaderValue, Response, StatusCode, Version};
 use http_body::Body;
 use http_body_util::BodyExt;
 use tokio::io::AsyncWriteExt;
@@ -54,25 +54,30 @@ where
             }
         }
         let add_date = options.send_date_header && !has_date;
+        // Such a response gets no framing headers either: a 1xx or 204 must not have them
+        // (RFC 9110 Section 8.6, RFC 9112 Section 6.1), and a length made up for a 304
+        // would be taken for that of the response it stands for.
+        let bodiless = is_bodiless(response.status());
         // If the body has a size hint, the Content-Length when it is not set
         let add_length = match response.body().size_hint().exact() {
-            Some(n) if length.is_none() => Some(n),
+            Some(n) if !bodiless && length.is_none() => Some(n),
             _ => None,
         };
         // Responses with trailers require chunked encoding.
-        let chunked = write_trailers
-            || match encoding {
-                Some(v) => v.to_str().ok().is_some_and(|s| {
-                    s.split(',')
-                        .any(|s| s.trim().eq_ignore_ascii_case("chunked"))
-                }),
-                None => {
-                    add_length.is_none()
-                        && length
-                            .and_then(|v| v.to_str().ok())
-                            .is_none_or(|s| s.parse::<u64>().is_err())
-                }
-            };
+        let chunked = !bodiless
+            && (write_trailers
+                || match encoding {
+                    Some(v) => v.to_str().ok().is_some_and(|s| {
+                        s.split(',')
+                            .any(|s| s.trim().eq_ignore_ascii_case("chunked"))
+                    }),
+                    None => {
+                        add_length.is_none()
+                            && length
+                                .and_then(|v| v.to_str().ok())
+                                .is_none_or(|s| s.parse::<u64>().is_err())
+                    }
+                });
 
         // The Date and Content-Length the head adds go after the response's own headers,
         // where inserting them into the map put them; a chunked response, which changes
@@ -101,7 +106,7 @@ where
             (add_date, add_length)
         };
 
-        let content_length = if chunked {
+        let content_length = if chunked || bodiless {
             None
         } else if let Some(n) = added_length {
             Some(n)
@@ -118,7 +123,7 @@ where
                 .transpose()?
         };
 
-        let (parts, body, chunked) = if !is_head {
+        let (parts, body, chunked) = if !is_head && !bodiless {
             let (parts, body) = response.into_parts();
             (parts, Some(body), chunked)
         } else {
@@ -169,7 +174,7 @@ where
             self.write_buf.push(IoSlice::new(head));
         }
 
-        if !chunked {
+        if !chunked && body.is_some() {
             if let Some(content_length) = content_length {
                 if let Some(zero_copy) = parts.extensions.get::<ZerocopyResponse>() {
                     if zerocopy.enabled() {
@@ -348,4 +353,14 @@ where
 
         Ok(())
     }
+}
+
+/// Whether a response with this status ends with its head, whatever its fields say
+/// (RFC 9112 Section 6.3). A 304 may carry the `Content-Length` of the response it
+/// stands for (RFC 9110 Section 8.6).
+#[inline]
+fn is_bodiless(status: StatusCode) -> bool {
+    status.is_informational()
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_MODIFIED
 }
