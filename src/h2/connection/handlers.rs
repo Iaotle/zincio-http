@@ -21,6 +21,7 @@ where
         // During graceful shutdown, the peer must not open streams beyond
         // the id advertised in GOAWAY (RFC 9113 Section 6.8).
         if self.graceful && stream_id > self.graceful_last_stream {
+            self.refuse_after_goaway(stream_id, end_headers, block);
             return;
         }
         let (start_new, remote_ended) = match self.streams.get_mut(&stream_id) {
@@ -49,6 +50,20 @@ where
             // the CONTINUATION-flood budget.
             self.check_continuation_flood(stream_id);
         }
+    }
+
+    /// Refuses a stream above the one our GOAWAY named. The peer may have opened
+    /// it before the GOAWAY reached it, and the frames that follow on it must not
+    /// be taken for frames on an idle stream, which would end the connection for
+    /// the streams still in flight (RFC 9113 Section 6.8).
+    fn refuse_after_goaway(&mut self, stream_id: u32, end_headers: bool, block: &[u8]) {
+        // The first HEADERS only: these may be the trailers of a refused request.
+        if !self.closed_streams.contains(&stream_id) {
+            self.mark_closed(stream_id);
+            self.writer
+                .write_reset(&mut self.out, stream_id, Reason::RefusedStream.code());
+        }
+        self.discard_block(stream_id, end_headers, block);
     }
 
     /// A CONTINUATION fragment of the open field block.

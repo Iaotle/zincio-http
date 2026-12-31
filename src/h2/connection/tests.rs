@@ -968,3 +968,54 @@ fn a_header_list_over_the_limit_leaves_the_hpack_table_in_step() {
         "stream 3 is valid and within the limit: {decoded:?}"
     );
 }
+
+#[test]
+fn a_request_that_crossed_the_goaway_does_not_end_the_connection() {
+    zincio::RuntimeBuilder::new()
+        .enable_timer(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (_client, server) = tokio::io::duplex(1 << 16);
+            let mut conn = Connection::new(server, Some(Duration::from_secs(5)), None);
+            // A stream in flight when the shutdown starts.
+            inject_pending_stream(&mut conn, 1);
+            conn.highest_stream_id = 1;
+            conn.begin_graceful_shutdown();
+
+            // What the peer had sent before it read the GOAWAY: a POST with
+            // trailers, a request it cancelled, and one with a split block.
+            let block = get_block_indexing("x-a", "crossed");
+            conn.handle_headers_frame(3, false, true, &block);
+            conn.handle_window_update(3, 1000);
+            conn.handle_data_frame(3, false, Bytes::from_static(b"test"))
+                .await;
+            conn.handle_headers_frame(3, true, true, b"\x00\x01t\x01v");
+            conn.handle_headers_frame(5, true, true, &valid_get_block());
+            conn.handle_reset_frame(5, Reason::Cancel.code());
+            conn.handle_headers_frame(7, true, false, &block[..8]);
+            conn.handle_continuation(7, true, &block[8..]);
+
+            assert!(
+                !conn.closing && conn.connection_error.is_none(),
+                "the connection was ended: {:?}",
+                conn.connection_error
+            );
+            assert!(
+                conn.streams.contains_key(&1),
+                "the stream in flight is gone"
+            );
+            assert_eq!(newest_table_value(&mut conn), b"crossed");
+            let refused: Vec<u32> = decode_frames(&conn.out)
+                .iter()
+                .filter_map(|f| match f {
+                    Frame::Reset {
+                        stream_id,
+                        error_code,
+                    } if *error_code == Reason::RefusedStream.code() => Some(*stream_id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(refused, [3, 5, 7], "each is refused once");
+        });
+}
