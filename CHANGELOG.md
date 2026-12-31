@@ -21,6 +21,7 @@
 - Improved 100 Continue response handling for HTTP/1.x
 - The library now needs a `unstable-internals` Cargo feature (disabled by default) to expose unstable HTTP/1.x and HTTP/2 protocol internals (**breaking change**).
 - The library now accepts `http::StatusCode` instead of a boolean in the error handler function (**breaking change**).
+- The HTTP/1.x server now waits for the handler alone when a request has no body, no 100 Continue and no early hints.
 - The HTTP/1.x server now allows responses to intentionally set `Connection: close` to close HTTP/1.x connections.
 - The HTTP/1.x server now checks the sent response body size against declared `Content-Length` value.
 - The HTTP/1.x server now limits the chunk size read to 4096 bytes (similar to `net/http` in Go), with larger chunks being read every 4096 bytes (not rejected).

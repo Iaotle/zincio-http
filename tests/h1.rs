@@ -632,6 +632,50 @@ async fn test_http_pipelining() {
 }
 
 #[tokio::test]
+async fn test_requests_without_body_end_their_bodies() {
+    on_local(async {
+        let requests = concat!(
+            "GET /get HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "HEAD /head HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "POST /post HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+            "DELETE /delete HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        let (response, result) = tokio::time::timeout(
+            Duration::from_secs(5),
+            round_trip_with(
+                4096,
+                Http1Options::new().header_read_timeout(None),
+                |req| async {
+                    let path = req.uri().path().to_owned();
+                    // The body of a request without one ends at once.
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    assert!(body.is_empty());
+                    Ok::<_, http::Error>(
+                        http::Response::builder()
+                            .status(200)
+                            .body(Full::new(Bytes::from(path.into_bytes())))
+                            .unwrap(),
+                    )
+                },
+                requests.as_bytes(),
+            ),
+        )
+        .await
+        .expect("a request without a body was not answered");
+
+        let response = String::from_utf8(response).unwrap();
+        assert_eq!(response.matches("HTTP/1.1 200 OK\r\n").count(), 4);
+        let get = response.find("\r\n\r\n/get").unwrap();
+        let post = response.find("\r\n\r\n/post").unwrap();
+        let delete = response.find("\r\n\r\n/delete").unwrap();
+        assert!(get < post && post < delete);
+        assert!(!response.contains("/head"));
+        result.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn test_early_hints_before_final_response() {
     on_local(async {
         let (response, result) = round_trip_with(

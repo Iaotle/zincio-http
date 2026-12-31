@@ -466,10 +466,20 @@ where
 
             let continue_sent = Rc::new(RefCell::new(false));
 
+            // Without a body, 100 Continue or early hints, the handler is awaited alone
+            let handler_alone = content_length == 0
+                && !chunked
+                && !is_100_continue
+                && !self.options.enable_early_hints;
+            let body_tx = (!handler_alone).then_some(body_tx);
+
             // Had to wrap it in scope because of the body read stack-allocated and pinned future...
             let was_upgraded = {
                 let mut read_self = self.read.borrow_mut();
                 let read_body_fut_unpin = async {
+                    let Some(body_tx) = body_tx else {
+                        return Ok(());
+                    };
                     if chunked {
                         read_self
                             .read_chunked_body_fn(
@@ -502,7 +512,12 @@ where
                     None
                 };
 
-                let (mut response, read_body_fut) = {
+                let (mut response, read_body_fut) = if handler_alone {
+                    let response = request_fn(request)
+                        .await
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                    (response, None)
+                } else {
                     let mut write_self = self.write.borrow_mut();
                     let body_obtained = Rc::new(RefCell::new(false));
 
