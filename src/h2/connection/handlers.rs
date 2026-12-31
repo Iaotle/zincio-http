@@ -41,6 +41,7 @@ where
         };
         if remote_ended {
             self.stream_error(stream_id, Reason::StreamClosed);
+            self.discard_block(stream_id, end_headers, block);
         } else if start_new {
             self.open_request_stream(stream_id, end_stream, end_headers, block);
         } else if !end_headers {
@@ -53,6 +54,14 @@ where
     /// A CONTINUATION fragment of the open field block.
     #[inline]
     pub(crate) fn handle_continuation(&mut self, stream_id: u32, end_headers: bool, block: &[u8]) {
+        if self
+            .discarded_block
+            .as_ref()
+            .is_some_and(|discarded| discarded.stream_id == stream_id)
+        {
+            self.discard_block(stream_id, end_headers, block);
+            return;
+        }
         let Some(entry) = self.streams.get_mut(&stream_id) else {
             // The codec already rejects stray CONTINUATION frames;
             // this guard keeps the module safe on its own.
@@ -68,6 +77,31 @@ where
             self.complete_blocks.push_back(stream_id);
         } else {
             self.check_continuation_flood(stream_id);
+        }
+    }
+
+    /// Takes a fragment of a field block nobody wants and, once the block is
+    /// complete, decodes it: the HPACK table belongs to the connection, so it has
+    /// to follow every block the peer sends (RFC 9113 Section 4.3).
+    fn discard_block(&mut self, stream_id: u32, end_headers: bool, block: &[u8]) {
+        let mut discarded = self.discarded_block.take().unwrap_or(DiscardedBlock {
+            stream_id,
+            block: Vec::new(),
+            frames: 0,
+        });
+        discarded.block.extend_from_slice(block);
+        discarded.frames += 1;
+        if end_headers {
+            match self.request_decoder.decode(&discarded.block, &mut 0) {
+                Ok(_) | Err(HpackError::HeaderListTooLarge) => {}
+                Err(_) => self.goaway(Reason::CompressionError, b"hpack decode error"),
+            }
+        } else if discarded.frames > self.max_continuation_frames {
+            // CONTINUATION flood (CVE-2024-27919). There is no stream left to
+            // reset, and without the block the table is lost.
+            self.goaway(Reason::EnhanceYourCalm, b"too many continuation frames");
+        } else {
+            self.discarded_block = Some(discarded);
         }
     }
 
@@ -122,6 +156,7 @@ where
             );
             self.writer
                 .write_reset(&mut self.out, stream_id, Reason::RefusedStream.code());
+            self.discard_block(stream_id, end_headers, block);
             return;
         }
         // The message channel would only ever hold a few messages

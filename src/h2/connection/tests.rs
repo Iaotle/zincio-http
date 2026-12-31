@@ -842,3 +842,90 @@ fn data_past_the_content_length_is_a_stream_error_at_once() {
         "{decoded:?}"
     );
 }
+
+/// `GET_WITHOUT_INDEXING`, then `name: value` put in the dynamic table.
+fn get_block_indexing(name: &str, value: &str) -> Vec<u8> {
+    let mut block = GET_WITHOUT_INDEXING.to_vec();
+    block.extend([0x40, name.len() as u8]);
+    block.extend(name.as_bytes());
+    block.push(value.len() as u8);
+    block.extend(value.as_bytes());
+    block
+}
+
+/// GET, http, /, and `:authority: x` that stays out of the dynamic table.
+const GET_WITHOUT_INDEXING: &[u8] = &[0x82, 0x86, 0x84, 0x01, 0x01, b'x'];
+
+/// The value of the newest entry of the table for the peer's field blocks.
+fn newest_table_value(conn: &mut Connection<tokio::io::DuplexStream>) -> Vec<u8> {
+    let headers = conn
+        .request_decoder
+        .decode(&[0x80 | 62], &mut 0)
+        .expect("the dynamic table has an entry");
+    headers[0].value().to_vec()
+}
+
+#[test]
+fn the_block_of_a_refused_stream_reaches_the_hpack_table() {
+    // RFC 9113 Section 4.3: a field block is decoded even when it is discarded.
+    let (_client, server) = tokio::io::duplex(1 << 16);
+    let mut conn = Connection::new(server, Some(Duration::from_secs(5)), None);
+    conn.opts.max_concurrent_streams = 1;
+    inject_pending_stream(&mut conn, 1);
+    conn.highest_stream_id = 1;
+
+    conn.handle_headers_frame(3, true, true, &get_block_indexing("x-a", "whole"));
+    assert_eq!(newest_table_value(&mut conn), b"whole");
+
+    // The same with the block split over HEADERS and CONTINUATION frames.
+    let block = get_block_indexing("x-a", "split");
+    conn.handle_headers_frame(5, true, false, &block[..8]);
+    conn.handle_continuation(5, false, &block[8..10]);
+    conn.handle_continuation(5, true, &block[10..]);
+    assert_eq!(newest_table_value(&mut conn), b"split");
+
+    assert!(!conn.closing, "{:?}", conn.connection_error);
+    let refused: Vec<u32> = decode_frames(&conn.out)
+        .iter()
+        .filter_map(|f| match f {
+            Frame::Reset {
+                stream_id,
+                error_code,
+            } if *error_code == Reason::RefusedStream.code() => Some(*stream_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(refused, [3, 5]);
+}
+
+#[test]
+fn a_continuation_flood_on_a_refused_stream_closes_the_connection() {
+    let (_client, server) = tokio::io::duplex(1 << 16);
+    let mut conn = Connection::new(server, Some(Duration::from_secs(5)), None);
+    conn.opts.max_concurrent_streams = 0;
+    conn.max_continuation_frames = 3;
+    conn.handle_headers_frame(1, true, false, &[0x82]);
+    conn.handle_continuation(1, false, &[0x82]);
+    conn.handle_continuation(1, false, &[0x82]);
+    assert!(!conn.closing, "{:?}", conn.connection_error);
+    conn.handle_continuation(1, false, &[0x82]);
+    assert!(decode_frames(&conn.out).iter().any(|f| matches!(
+        f,
+        Frame::GoAway { error_code, .. } if *error_code == Reason::EnhanceYourCalm.code()
+    )));
+}
+
+#[test]
+fn the_block_of_headers_after_the_requests_end_reaches_the_hpack_table() {
+    // A stream error (RFC 9113 Section 5.1): the connection goes on.
+    let (_client, server) = tokio::io::duplex(1 << 16);
+    let mut conn = Connection::new(server, Some(Duration::from_secs(5)), None);
+    let block = get_block_indexing("x-a", "late");
+    inject_dispatched_stream(&mut conn, 1);
+    conn.streams.get_mut(&1).expect("stream 1").remote_ended = true;
+    conn.handle_headers_frame(1, true, false, &block[..8]);
+    conn.handle_continuation(1, true, &block[8..]);
+    assert!(!conn.closing, "{:?}", conn.connection_error);
+    assert!(!conn.streams.contains_key(&1));
+    assert_eq!(newest_table_value(&mut conn), b"late");
+}

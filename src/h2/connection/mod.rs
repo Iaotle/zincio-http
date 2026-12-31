@@ -209,6 +209,8 @@ pub struct Connection<Io> {
     /// Stream ids whose FIELD_BLOCK completed (END_HEADERS seen) and
     /// awaits finalization.
     complete_blocks: VecDeque<u32>,
+    /// The open field block of a stream that has no entry to collect it.
+    discarded_block: Option<DiscardedBlock>,
     /// Maximum number of frames a single header field block may span before
     /// it is treated as a CONTINUATION flood and reset (CVE-2024-27919).
     max_continuation_frames: usize,
@@ -276,6 +278,7 @@ where
             pending_accept_since: std::time::Instant::now(),
             wake_tx: None,
             complete_blocks: VecDeque::new(),
+            discarded_block: None,
             max_continuation_frames: 16,
             drain_ids: Vec::new(),
             outbound_ids: Vec::new(),
@@ -759,6 +762,15 @@ where
             None => http_body::SizeHint::default(),
         }
     }
+}
+
+/// A field block that is decoded only to keep the HPACK table in step with
+/// the peer's (RFC 9113 Section 4.3). At most one block is open at a time.
+struct DiscardedBlock {
+    stream_id: u32,
+    block: Vec<u8>,
+    /// Frames the block has taken, for the CONTINUATION-flood limit.
+    frames: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
