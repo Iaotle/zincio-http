@@ -420,6 +420,22 @@ fn pending_accept_reset_budget_closes_with_enhance_your_calm() {
 }
 
 #[test]
+fn pending_accept_reset_budget_refills_before_it_is_compared() {
+    let (_client, server) = tokio::io::duplex(1 << 16);
+    let mut conn = Connection::new(server, Some(Duration::from_secs(5)), None);
+    conn.opts.max_pending_accept_reset_streams = Some(2);
+    // A burst that used up the budget, ten seconds ago.
+    conn.pending_accept_resets = 2.0;
+    conn.pending_accept_since = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(10))
+        .expect("the clock is older than ten seconds");
+    inject_pending_stream(&mut conn, 1);
+    conn.handle_reset_frame(1, Reason::Cancel.code());
+    assert!(!conn.closing, "{:?}", conn.connection_error);
+    assert_eq!(conn.pending_accept_resets, 1.0);
+}
+
+#[test]
 fn pending_accept_reset_budget_can_be_disabled() {
     let (_client, server) = tokio::io::duplex(1 << 16);
     let mut conn = Connection::new(server, Some(Duration::from_secs(5)), None);
