@@ -5,6 +5,7 @@
 **Not yet released**
 
 - Fixed connections unexpectedly closed due to overly strict encoded integer varint validation (for example when using debug builds of LSQUIC).
+- Fixed HTTP/1.x graceful shutdown not closing idle connections when the header read timeout is disabled.
 - Fixed HTTP/1.x request bodies being unexpectedly cleanly ended while connection is aborted.
 - Fixed HTTP/1.x server possibly deadlocking when a 100 Continue would be sent but there was 4xx or 5xx error response.
 - Fixed HTTP/1.x server splitting requests that contain trailers because trailers presence wasn't declared in a request header.
@@ -21,6 +22,7 @@
 - Improved 100 Continue response handling for HTTP/1.x
 - The library now needs a `unstable-internals` Cargo feature (disabled by default) to expose unstable HTTP/1.x and HTTP/2 protocol internals (**breaking change**).
 - The library now accepts `http::StatusCode` instead of a boolean in the error handler function (**breaking change**).
+- The HTTP/1.x server now keeps one header read timer and one graceful shutdown wait per connection instead of one per request, and serves a request head that arrives together with the graceful shutdown.
 - The HTTP/1.x server now allows responses to intentionally set `Connection: close` to close HTTP/1.x connections.
 - The HTTP/1.x server now checks the sent response body size against declared `Content-Length` value.
 - The HTTP/1.x server now limits the chunk size read to 4096 bytes (similar to `net/http` in Go), with larger chunks being read every 4096 bytes (not rejected).

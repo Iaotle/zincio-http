@@ -14,7 +14,7 @@ pub(crate) type RawHandle = std::os::fd::RawFd;
 #[cfg(windows)]
 pub(crate) type RawHandle = std::os::windows::io::RawHandle;
 
-use std::{cell::RefCell, mem::MaybeUninit, rc::Rc};
+use std::{cell::RefCell, future::Future, mem::MaybeUninit, rc::Rc};
 
 use bytes::{Buf, Bytes, BytesMut};
 use http::{header, HeaderValue, Request, Response, Version};
@@ -233,38 +233,53 @@ where
         Z: ZerocopySend<Io>,
     {
         let mut keep_alive = true;
+        // One wait for the shutdown and one timer for the whole connection
+        let mut cancelled = self
+            .cancel_token
+            .clone()
+            .map(|token| Box::pin(token.cancelled_owned()));
+        let mut header_timer: Option<std::pin::Pin<Box<zincio::time::Sleep>>> = None;
 
         while keep_alive {
-            let (mut request, body_tx, send_continue_body) = match if let Some(timeout) =
-                self.options.header_read_timeout
-            {
-                zincio::time::timeout(timeout, async {
-                    if let Some(token) = self.cancel_token.clone() {
-                        token
-                            .run_until_cancelled(
-                                self.read
-                                    .get_mut()
-                                    .read_request(&self.options, &self.cached_headers),
-                            )
-                            .await
-                    } else {
-                        Some(
-                            self.read
-                                .get_mut()
-                                .read_request(&self.options, &self.cached_headers)
-                                .await,
-                        )
+            let deadline = self
+                .options
+                .header_read_timeout
+                .map(|timeout| std::time::Instant::now() + timeout);
+            if let (Some(deadline), None) = (deadline, &header_timer) {
+                header_timer = Some(Box::pin(zincio::time::sleep_until(deadline)));
+            }
+            let outcome = {
+                let read = self
+                    .read
+                    .get_mut()
+                    .read_request(&self.options, &self.cached_headers);
+                let mut read = std::pin::pin!(read);
+                std::future::poll_fn(|cx| {
+                    if let std::task::Poll::Ready(read) = read.as_mut().poll(cx) {
+                        return std::task::Poll::Ready(Ok(Some(read)));
                     }
+                    if let Some(cancelled) = cancelled.as_mut() {
+                        if cancelled.as_mut().poll(cx).is_ready() {
+                            return std::task::Poll::Ready(Ok(None));
+                        }
+                    }
+                    if let (Some(deadline), Some(timer)) = (deadline, header_timer.as_mut()) {
+                        // The timer is moved only once it fires before this request's deadline
+                        if timer.as_mut().poll(cx).is_ready() {
+                            if std::time::Instant::now() >= deadline {
+                                return std::task::Poll::Ready(Err(()));
+                            }
+                            timer.as_mut().reset(deadline);
+                            if timer.as_mut().poll(cx).is_ready() {
+                                return std::task::Poll::Ready(Err(()));
+                            }
+                        }
+                    }
+                    std::task::Poll::Pending
                 })
                 .await
-            } else {
-                Ok(Some(
-                    self.read
-                        .get_mut()
-                        .read_request(&self.options, &self.cached_headers)
-                        .await,
-                ))
-            } {
+            };
+            let (mut request, body_tx, send_continue_body) = match outcome {
                 Ok(Some(Ok(Some(d)))) => d,
                 Ok(Some(Ok(None))) => {
                     return Ok(());

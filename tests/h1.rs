@@ -744,6 +744,110 @@ fn test_slowloris() {
         });
 }
 
+#[test]
+fn test_header_read_timeout_counts_from_each_request() {
+    zincio::RuntimeBuilder::new()
+        .enable_timer(true)
+        .build()
+        .unwrap()
+        .block_on(async move {
+            let (client_io, server_io) = tokio::io::duplex(4096);
+            let server_task = zincio::spawn(
+                Http1::new(
+                    server_io,
+                    Http1Options::new().header_read_timeout(Some(Duration::from_millis(300))),
+                )
+                .handle(|_req| async {
+                    Ok::<_, http::Error>(
+                        http::Response::builder()
+                            .status(200)
+                            .body(Full::new(Bytes::from_static(b"Hello")))
+                            .unwrap(),
+                    )
+                }),
+            );
+            let (mut client_reader, mut client_writer) = tokio::io::split(client_io);
+
+            // The third request comes after the first one's deadline has passed.
+            for request in 0..3 {
+                if request > 0 {
+                    zincio::time::sleep(Duration::from_millis(200)).await;
+                }
+                client_writer
+                    .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut response_buf = Vec::new();
+                while !response_buf.ends_with(b"Hello") {
+                    let mut chunk = [0u8; 1024];
+                    let n = client_reader.read(&mut chunk).await.unwrap();
+                    assert_ne!(n, 0, "connection closed before the response");
+                    response_buf.extend_from_slice(&chunk[..n]);
+                }
+                assert!(response_buf.starts_with(b"HTTP/1.1 200 OK\r\n"));
+            }
+
+            // An unfinished head gets the whole timeout of its own.
+            let started = std::time::Instant::now();
+            client_writer
+                .write_all(b"GET / HTTP/1.1\r\n")
+                .await
+                .unwrap();
+            let mut response_buf = Vec::new();
+            client_reader.read_to_end(&mut response_buf).await.unwrap();
+            assert!(response_buf.starts_with(b"HTTP/1.1 408 Request Timeout\r\n"));
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(250) && elapsed < Duration::from_secs(2),
+                "timed out after {elapsed:?}"
+            );
+
+            assert!(server_task.await.is_err());
+        });
+}
+
+#[tokio::test]
+async fn test_graceful_shutdown_closes_idle_connection_without_header_timeout() {
+    on_local(async {
+        let token = tokio_util::sync::CancellationToken::new();
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let server_task = tokio::task::spawn_local(
+            Http1::new(server_io, Http1Options::new().header_read_timeout(None))
+                .graceful_shutdown_token(token.clone())
+                .handle(|_req| async {
+                    Ok::<_, http::Error>(
+                        http::Response::builder()
+                            .status(200)
+                            .body(Full::new(Bytes::from_static(b"Hello")))
+                            .unwrap(),
+                    )
+                }),
+        );
+        let (mut client_reader, mut client_writer) = tokio::io::split(client_io);
+
+        client_writer
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response_buf = Vec::new();
+        while !response_buf.ends_with(b"Hello") {
+            let mut chunk = [0u8; 1024];
+            let n = client_reader.read(&mut chunk).await.unwrap();
+            assert_ne!(n, 0, "connection closed before the response");
+            response_buf.extend_from_slice(&chunk[..n]);
+        }
+
+        // The connection is idle and the client keeps it open.
+        token.cancel();
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("an idle connection outlived the graceful shutdown")
+            .unwrap()
+            .unwrap();
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn test_100_continue_response_triggered() {
     on_local(async {
