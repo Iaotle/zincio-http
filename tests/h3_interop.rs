@@ -24,6 +24,7 @@ use zincio_http::{
 };
 
 const H3_NO_ERROR: u64 = 0x0100;
+const H3_REQUEST_REJECTED: u64 = 0x010b;
 
 const SETTINGS_QPACK_MAX_TABLE_CAPACITY: u64 = 0x1;
 const SETTINGS_MAX_FIELD_SECTION_SIZE: u64 = 0x6;
@@ -748,6 +749,105 @@ async fn h3_client_goaway_graceful_shutdown() {
 
         drop(stream);
         client.shutdown();
+        server.finish();
+    })
+    .await;
+}
+
+/// The id in the GOAWAY on the server's control stream. The streams come with it: to
+/// drop one is to stop it, and they are critical (RFC 9114 Section 6.2.1).
+async fn read_goaway(conn: &quinn::Connection) -> (u64, Vec<quinn::RecvStream>) {
+    let mut streams = Vec::new();
+    loop {
+        let mut recv = conn.accept_uni().await.expect("server uni stream");
+        let mut stream_type = [0u8; 1];
+        recv.read_exact(&mut stream_type)
+            .await
+            .expect("uni stream type");
+        if stream_type[0] != 0x00 {
+            streams.push(recv);
+            continue;
+        }
+        let mut reader = FrameReader::new();
+        loop {
+            match reader.next(&mut recv).await {
+                Some(Frame::Goaway(id)) => {
+                    streams.push(recv);
+                    return (id, streams);
+                }
+                Some(_) => {}
+                None => panic!("the control stream ended without a GOAWAY"),
+            }
+        }
+    }
+}
+
+/// RFC 9114 Section 5.2: the GOAWAY names the first request that is not processed. A
+/// client sends that one again elsewhere, so it must not name one that is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fixture_client_goaway_spares_the_request_in_flight() {
+    with_timeout(async {
+        let (_server_ep, _client_ep, client_conn, server_conn) = loopback_pair().await;
+        let (start_tx, start_rx) = mpsc::channel::<String>();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let server = NativeServer::start(server_conn, Http3Options::new(), {
+            let release = Arc::clone(&release);
+            move |request: Request<Incoming>| {
+                let (start_tx, release) = (start_tx.clone(), Arc::clone(&release));
+                async move {
+                    start_tx.send(request.uri().path().to_owned()).ok();
+                    release.notified().await;
+                    Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from_static(
+                        b"served",
+                    ))))
+                }
+            }
+        });
+        let mut client = Fixture::new(client_conn.clone()).await;
+
+        let (mut send, in_flight) = client.request_get("/in-flight").await;
+        send.finish().expect("finish the request");
+        let in_flight_id = u64::from(in_flight.id());
+        let started = start_rx.recv_timeout(Duration::from_secs(5));
+        assert_eq!(started.as_deref(), Ok("/in-flight"));
+
+        server.cancel();
+        let (goaway, _streams) = read_goaway(&client_conn).await;
+        assert_eq!(goaway, in_flight_id + 4, "the first request not taken");
+
+        // The request the GOAWAY names is refused and does not reach the handler.
+        let (_send, refused) = client.request_get("/refused").await;
+        assert_eq!(u64::from(refused.id()), goaway);
+        assert_eq!(reset_code(refused).await, Some(H3_REQUEST_REJECTED));
+
+        // The one in flight is served to its end, and then the connection closes.
+        release.notify_one();
+        let (sections, body) = client.response(in_flight).await;
+        assert_eq!(sections[0][":status"], "200");
+        assert_eq!(body, b"served");
+        expect_app_close(&client_conn, H3_NO_ERROR).await;
+        assert!(
+            start_rx.try_recv().is_err(),
+            "the refused request was served"
+        );
+        server.finish();
+    })
+    .await;
+}
+
+/// With no request taken the GOAWAY names the first one there can be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fixture_client_goaway_without_requests_names_the_first() {
+    with_timeout(async {
+        let (_server_ep, _client_ep, client_conn, server_conn) = loopback_pair().await;
+        let server = NativeServer::start(server_conn, Http3Options::new(), |_request| async {
+            Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::new())))
+        });
+        let _client = Fixture::new(client_conn.clone()).await;
+        server.cancel();
+        let (goaway, _streams) = read_goaway(&client_conn).await;
+        assert_eq!(goaway, 0);
+        expect_app_close(&client_conn, H3_NO_ERROR).await;
         server.finish();
     })
     .await;
