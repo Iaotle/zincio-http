@@ -7,6 +7,7 @@ use crate::response::sanitize_response_headers;
 use crate::{HttpProtocol, Incoming, StreamErrorCallback};
 
 mod date;
+mod receive;
 mod stream;
 mod upgrade;
 
@@ -41,6 +42,7 @@ pub mod options;
 mod options;
 
 pub use options::Http2Options;
+pub use receive::{ReceivePolicy, ReceiveState};
 
 pub(crate) use stream::H2Body;
 
@@ -93,6 +95,7 @@ pub struct Http2<Io> {
     options: Http2Options,
     cancel_token: Option<CancellationToken>,
     stream_error_callback: Option<StreamErrorCallback>,
+    receive_policy: Option<Box<dyn ReceivePolicy>>,
 }
 
 impl<Io> Http2<Io>
@@ -114,7 +117,16 @@ where
             options,
             cancel_token: None,
             stream_error_callback: None,
+            receive_policy: None,
         }
+    }
+
+    /// Has `policy` decide the connection receive window from the first request body on.
+    /// Until then the options count.
+    #[inline]
+    pub fn receive_policy(mut self, policy: Box<dyn ReceivePolicy>) -> Self {
+        self.receive_policy = Some(policy);
+        self
     }
 
     /// Attaches a [`CancellationToken`] for graceful shutdown. Cancelling it
@@ -190,6 +202,10 @@ where
             connection.with_stream_error_callback(callback)
         } else {
             connection
+        };
+        let connection = match self.receive_policy {
+            Some(policy) => connection.with_receive_policy(policy),
+            None => connection,
         };
         connection.handle(shared, options).await
     }

@@ -260,6 +260,12 @@ pub struct Connection<Io> {
     frame_buffer: Vec<u8>,
     /// Invoked with a [`std::io::Error`] whenever a stream fails.
     stream_error_callback: Option<crate::StreamErrorCallback>,
+    /// Decides the connection window, when the options do not.
+    receive_policy: Option<Box<dyn crate::h2::ReceivePolicy>>,
+    /// Bytes that wait for handlers.
+    waiting: usize,
+    /// Something of that has changed since the policy was last asked.
+    receive_changed: bool,
     /// First connection-level protocol error seen (set by [`Connection::goaway`]).
     connection_error: Option<std::io::Error>,
     stream_header_timeouts: futures_util::stream::FuturesUnordered<HeaderTimeoutFut>,
@@ -319,6 +325,9 @@ where
             date_cache: Arc::new(DateCache::new()),
             frame_buffer: Vec::new(),
             stream_error_callback: None,
+            receive_policy: None,
+            waiting: 0,
+            receive_changed: false,
             connection_error: None,
             stream_header_timeouts: futures_util::stream::FuturesUnordered::new(),
             stream_header_timeouts_cancel: FxHashMap::default(),
@@ -330,6 +339,13 @@ where
     #[inline]
     pub fn with_shutdown(mut self, token: CancellationToken) -> Self {
         self.shutdown = Some(token);
+        self
+    }
+
+    /// Has `policy` decide the connection receive window.
+    #[inline]
+    pub fn with_receive_policy(mut self, policy: Box<dyn crate::h2::ReceivePolicy>) -> Self {
+        self.receive_policy = Some(policy);
         self
     }
 
@@ -445,6 +461,9 @@ where
             wake_tx.clone(),
             self.connection_step(),
             self.stream_step(),
+            self.receive_policy
+                .as_ref()
+                .and_then(|policy| policy.guard()),
         ));
         self.wake_tx = Some(wake_tx);
         self.out.reserve(8 * 1024);

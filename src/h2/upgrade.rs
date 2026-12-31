@@ -265,7 +265,7 @@ mod tests {
     fn pending_waits_survive_moving_the_halves() {
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let (released_tx, _released_rx) = kanal::bounded_async(1);
-        let released = crate::h2::stream::Released::new(released_tx, 1, 1);
+        let released = crate::h2::stream::Released::new(released_tx, 1, 1, None);
         let (body_tx, body_rx) = crate::h2::stream::body_queue(1, released);
         let (msg_tx, msg_rx) = kanal::bounded_async(8);
         let (_reset_tx, reset_rx) = kanal::bounded_async(1);

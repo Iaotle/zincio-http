@@ -5,6 +5,7 @@
 //! once it is taken or thrown away. So the windows bound the queue.
 
 use std::{
+    any::Any,
     collections::VecDeque,
     sync::Arc,
     task::{Context, Poll, Waker},
@@ -26,12 +27,15 @@ pub(crate) struct Released {
     state: Mutex<ReleasedState>,
     /// Wakes the connection when it has credit worth a WINDOW_UPDATE to give back.
     wake_tx: kanal::AsyncSender<()>,
-    connection_step: usize,
     stream_step: usize,
+    /// Held for as long as anything waits. With it, what a handler has taken counts until
+    /// it is dropped.
+    guard: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 #[derive(Default)]
 struct ReleasedState {
+    connection_step: usize,
     total: usize,
     streams: FxHashMap<u32, usize>,
 }
@@ -42,13 +46,22 @@ impl Released {
         wake_tx: kanal::AsyncSender<()>,
         connection_step: usize,
         stream_step: usize,
+        guard: Option<Arc<dyn Any + Send + Sync>>,
     ) -> Arc<Self> {
         Arc::new(Released {
-            state: Mutex::default(),
+            state: Mutex::new(ReleasedState {
+                connection_step,
+                ..Default::default()
+            }),
             wake_tx,
-            connection_step,
             stream_step,
+            guard,
         })
+    }
+
+    #[inline]
+    pub(crate) fn set_connection_step(&self, connection_step: usize) {
+        self.state.lock().connection_step = connection_step;
     }
 
     #[inline]
@@ -61,7 +74,7 @@ impl Released {
             state.total += bytes;
             let stream = state.streams.entry(stream_id).or_default();
             *stream += bytes;
-            *stream >= self.stream_step || state.total >= self.connection_step
+            *stream >= self.stream_step || state.total >= state.connection_step
         };
         if wake {
             let _ = self.wake_tx.try_send(());
@@ -74,6 +87,28 @@ impl Released {
         let mut state = self.state.lock();
         streams.extend(state.streams.drain());
         std::mem::take(&mut state.total)
+    }
+}
+
+/// Data a handler has taken and not dropped.
+struct Taken {
+    data: Bytes,
+    released: Arc<Released>,
+    stream_id: u32,
+}
+
+impl AsRef<[u8]> for Taken {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Drop for Taken {
+    #[inline]
+    fn drop(&mut self) {
+        let bytes = std::mem::take(&mut self.data).len();
+        self.released.add(self.stream_id, bytes);
     }
 }
 
@@ -218,8 +253,20 @@ impl BodyReceiver {
             state.bytes -= bytes;
             (msg, bytes)
         };
-        self.0.released.add(self.0.stream_id, bytes);
-        Poll::Ready(Some(msg))
+        let queue = &self.0;
+        Poll::Ready(Some(match msg {
+            BodyMsg::Data(data) if queue.released.guard.is_some() => {
+                BodyMsg::Data(Bytes::from_owner(Taken {
+                    data,
+                    released: Arc::clone(&queue.released),
+                    stream_id: queue.stream_id,
+                }))
+            }
+            msg => {
+                queue.released.add(queue.stream_id, bytes);
+                msg
+            }
+        }))
     }
 }
 
@@ -242,7 +289,7 @@ mod tests {
         BodyReceiver,
     ) {
         let (wake_tx, wake_rx) = kanal::bounded_async(1);
-        let released = Released::new(wake_tx, 100, 50);
+        let released = Released::new(wake_tx, 100, 50, None);
         let (tx, rx) = body_queue(1, Arc::clone(&released));
         (released, wake_rx, tx, rx)
     }

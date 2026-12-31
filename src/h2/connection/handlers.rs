@@ -155,6 +155,7 @@ where
         entry.reset_rx = Some(reset_rx);
         // A request that ended with HEADERS has no body channel.
         if !end_stream {
+            self.receive_changed = true;
             let released = self.released.as_ref().expect("released credit");
             let (body_tx, body_rx) = body_queue(stream_id, Arc::clone(released));
             entry.body_tx = Some(body_tx);
@@ -422,17 +423,48 @@ where
     pub(crate) fn return_credit(&mut self) {
         let mut streams = std::mem::take(&mut self.released_streams);
         if let Some(released) = &self.released {
-            self.recv_released += released.take(&mut streams);
+            let bytes = released.take(&mut streams);
+            self.recv_released += bytes;
+            self.waiting = self.waiting.saturating_sub(bytes);
+            self.receive_changed |= bytes > 0;
         }
         for (stream_id, bytes) in streams.drain(..) {
             self.return_stream_credit(stream_id, bytes);
         }
         self.released_streams = streams;
-        if self.recv_released >= self.connection_step() {
+        if self.receive_policy.is_some() {
+            self.ask_policy();
+        } else if self.recv_released >= self.connection_step() {
             let bytes = std::mem::take(&mut self.recv_released);
             self.recv_window += bytes as i64;
             self.writer
                 .write_window_update(&mut self.out, 0, bytes as u32);
+        }
+    }
+
+    /// Gives the connection the window its policy wants for it now.
+    fn ask_policy(&mut self) {
+        if !std::mem::take(&mut self.receive_changed) {
+            return;
+        }
+        let Some(policy) = &mut self.receive_policy else {
+            return;
+        };
+        let window = policy.connection_window(crate::h2::ReceiveState {
+            waiting: self.waiting,
+            open: usize::try_from(self.recv_window).unwrap_or(0),
+            taken: std::mem::take(&mut self.recv_released),
+        });
+        let window = u32::try_from(window.min(i32::MAX as usize)).unwrap_or(0);
+        let step = Self::credit_step(window);
+        let more = i64::from(window) - self.recv_window;
+        if more >= step as i64 {
+            self.recv_window += more;
+            self.writer
+                .write_window_update(&mut self.out, 0, more as u32);
+        }
+        if let Some(released) = &self.released {
+            released.set_connection_step(step);
         }
     }
 
@@ -512,6 +544,7 @@ where
                         match entry.send_body(BodyMsg::Data(data)) {
                             Some(waiting) => {
                                 unused -= len;
+                                self.waiting += len;
                                 self.behind |= waiting > BEHIND;
                                 StreamDataState::Ok
                             }
@@ -522,6 +555,7 @@ where
             }
         };
         self.recv_released += unused;
+        self.receive_changed = true;
         match state {
             StreamDataState::Idle => {
                 // DATA on an idle stream: connection error
